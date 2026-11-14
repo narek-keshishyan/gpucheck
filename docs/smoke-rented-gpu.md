@@ -40,6 +40,8 @@ cd gpucheck-server
 DATABASE_URL=sqlite:///./smoke.db uv run uvicorn gpucheck_server.app:app --port 8000
 ```
 
+That is enough for the single-card run in this section. A server refuses a lot upload that carries no account key (401), so for the lot uploads under "Multi-GPU machine" (steps 13 and 15) start this local test server with `ALLOW_ANONYMOUS_LOTS=1` in front of the command instead. Never set that on the production server.
+
 Expose it to the rented box with a reverse SSH tunnel (or use ngrok and pass its https URL instead):
 
 ```
@@ -100,11 +102,13 @@ This section was first run on real hardware on 2026-11-12 (four RTX 3090s). Run 
 10. Compare each `gpu<N>.json` manifest against `nvidia-smi -q` for serial, VBIOS version and PCIe link, and against `nvidia-smi -q -d ECC,ROW_REMAPPER` for the memory counters. The current PCIe link in the file is read under load (`pcie_link_under_load` is true), so compare it with `nvidia-smi` while a run is loading the card, not at idle, where the link drops to a lower speed.
 11. Record `timing.settle_s` for every card and each card's `metrics.idle_temp_c`; note whether cards 2..N read hotter at idle than card 1. These numbers decide the settle defaults.
 12. Repeat steps 3 and 5 on a consumer card (or run `--gpus 0` on one) and confirm the manifest fields that card does not support are simply absent and the run completes.
-13. Upload the lot to a local server, using the server and tunnel from section 4:
+13. Upload the lot to a local server, using the tunnel from section 4 and the server started with `ALLOW_ANONYMOUS_LOTS=1` as described there:
 
    ```
    gpucheck --upload-saved ./smoke-lot --server http://localhost:8000
    ```
+
+   Without that setting the upload is refused: gpucheck exits 1, leaves `smoke-lot` unchanged, and prints that the server takes a lot only with an account key, with the command to run once `GPUCHECK_API_KEY` is set. Seeing that message once is a useful check in itself. The alternative to the setting is a key (`python -m gpucheck_server.admin create NAME` on the local server, then `GPUCHECK_API_KEY` on the rented box), but an account upload returns no delete tokens, so the token check in step 15 would not apply.
 
    Open the lot page and each card page, and the card history page printed for each card. Confirm the lot page lists every position, including any card that was not tested, and that the serials recorded in `smoke-lot/lot.json` appear on the card pages (that run used `--include-serial`).
 14. Run a short lot without the flag, `gpucheck --quick --offline --gpus 0,1 --lot-dir ./smoke-noserial`, and confirm no serial is in its files: no `gpu<N>.json` contains a `serial` key (`grep -l serial smoke-noserial/gpu*.json` prints nothing), and every card's `serial` in `smoke-noserial/lot.json` is `null`.
