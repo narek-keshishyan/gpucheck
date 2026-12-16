@@ -1,10 +1,24 @@
 # gpucheck
 
-One command that stress-tests an NVIDIA GPU and reports throttling, power capping, recorded memory errors and below-reference throughput.
+For anyone who sells used NVIDIA GPUs (refurbishers, ITAD firms, GPU hosts): test each card before it ships and hand the buyer its test report.
+The buyer runs the same free, open-source test when the card arrives, so both sides have a record to point to if there is a question about its condition.
+
+gpucheck sits on top of a seller's own testing; it does not replace it. Results stay on the machine that ran the test unless you choose to upload one (see [Privacy](#privacy)). It works the same for anyone checking a single card they bought or rent.
 
 Website: [gpucheck.dev](https://gpucheck.dev).
 
-It records a short idle baseline, runs a sustained matrix-multiply load, and samples temperature, clocks, power, and throttle reasons the whole time. It then explains what it saw in plain language: thermal throttling, power-limit throttling, memory problems, or throughput well below what that model should deliver.
+Each run records a short idle baseline, runs a sustained matrix-multiply load, and samples temperature, clocks, power, and throttle reasons the whole time. It then explains what it saw in plain language: thermal throttling, power-limit throttling, memory problems, or throughput well below what that model should deliver. The report also records the card's firmware version, PCIe link and the memory errors the card has logged over its life.
+
+## Privacy
+
+- **Results stay on your machine.** Every run writes its result to a local file first. Nothing is sent anywhere unless you upload it.
+- **gpucheck asks before uploading**, and the default answer is no. In a script or any other non-interactive shell it never uploads unless you pass `--yes-upload`.
+- **`--offline` never uploads** and never contacts a server. `--dry-run` prints exactly what an upload would send, and sends nothing.
+- **Serial numbers are not read at all** unless you pass `--include-serial`. The GPU's UUID is replaced by a salted hash before anything is uploaded.
+- **Only what you choose to upload gets a link**: one card's result file, or a lot (every card that lot tested; choose the cards with `--gpus`). Everything else stays local.
+- **An uploaded result is public to anyone with its link**, and it is listed on that card's public history page. If it was run with `--include-serial`, the serial number is shown there. There is no private link yet: to give a buyer a report without publishing it, send them the local result files.
+
+Details of exactly what an upload contains are under [What gets uploaded](#what-gets-uploaded).
 
 ## Install
 
@@ -78,7 +92,7 @@ GPU numbering: PyTorch and NVML must agree on which card is GPU N, or the tool w
 
 `--certify` cannot be used with a lot. A single card (a machine with one GPU and `--gpus all`, or `--gpus N`) is an ordinary single run, unless you pass `--lot-dir` or `--label`: then that one card is written as a lot of one, and `--json` is not used. On a machine with more than one GPU, `--lot-dir` or `--label` needs `--gpus` as well: gpucheck refuses rather than make a labelled lot out of GPU 0 alone.
 
-The lot is always tested and saved on your machine, with or without an account. Uploading it to the gpucheck server needs an account key, because the public lot report is the paid part of gpucheck; a single card can be uploaded by anyone, so a buyer can re-run the test on one card and compare. To get a key, write to support@gpucheck.dev. Give it to gpucheck in the `GPUCHECK_API_KEY` environment variable:
+The lot is always tested and saved on your machine, with or without an account. Uploading it to the gpucheck server needs an account key; a single card can be uploaded by anyone, so a buyer can re-run the test on one card and compare. To get a key, write to support@gpucheck.dev. Give it to gpucheck in the `GPUCHECK_API_KEY` environment variable:
 
 ```
 export GPUCHECK_API_KEY='<your key>'
@@ -99,6 +113,32 @@ Then set the GPUCHECK_API_KEY environment variable to the key and run: gpucheck 
 Nothing has to be tested again. `--yes-upload` and `--upload-saved` send the lot even without a key and print the same message if the server refuses it. With `--server URL` pointing at another server, gpucheck asks as before, since a server you run yourself may accept lots without a key; if that server refuses for want of a key, the message says to ask whoever runs it. A key that the server does not know is reported as "API key was rejected by the server".
 
 Uploading a lot needs a server deployed with lot support; an older server answers 404, the upload is reported as failed, and the lot stays saved for `--upload-saved`.
+
+## Full servers (HGX) and NVLink
+
+What gpucheck does on a multi-GPU server today:
+
+| Command | What it does | Graded? |
+| --- | --- | --- |
+| `gpucheck --gpus all` | Tests each GPU on its own, one after another, with the same load as a single-card run. One result per card and a summary for the server (a lot). An 8-GPU server takes up to about two hours at the standard length. | Yes, each card against other cards of its model, once enough reference runs exist. |
+| `gpucheck --gpus all --together` | Loads every selected GPU at the same time, so the server's power supply and cooling carry the full load. Each card is still measured on its own. Takes one run length for the whole server. | No: measurements only. |
+| `--links` (with either of the above) | Reads each NVLink link's state and its replay, recovery and CRC error counters before and after the run. With `--together` it also copies 256 MiB of test data between every pair of GPUs that NVML reports as NVLink peers, there and back, and checks that it came back unchanged. | Rising error counters are reported as a warning and do not change a grade. The copy runs only with `--together`, so it is not graded either. |
+
+So on a complete server you can get both views: each GPU on its own (graded), and all GPUs loaded together with the NVLink checks (measured and reported, not graded yet). For example:
+
+```
+gpucheck --gpus all --thorough --lot-dir ./server-each        # each GPU on its own, graded
+gpucheck --gpus all --together --links --lot-dir ./server-all # all GPUs at once, plus the NVLink copy
+```
+
+What it does not measure: NVLink bandwidth or GPU-to-GPU throughput under load (the copy checks that data arrives unchanged, not how fast), collective (NCCL) performance, NVSwitch health on its own, or the server's network cards. NVIDIA's `nvbandwidth` and `nccl-tests` measure bandwidth and can be run alongside gpucheck.
+
+What it has been run on (November 2026, procedure and figures in `docs/smoke-rented-gpu.md`):
+
+- Two A100 SXM4 80GB GPUs in a rented container on an 8-GPU A100 NVLink server; only those two of its eight GPUs were visible. On them, a one-after-another lot, `--together` (loaded together, both cards were within 0.3% of their throughput alone), `--links` (12 active links per card, all counters readable) and the NVLink copy (data came back unchanged, and the NVLink data counters showed it went over the links) all worked, as did a one-hour run of both cards together.
+- A one-after-another lot on one machine with four RTX 3090s (no NVLink).
+
+It has **not** been run on all eight GPUs of a server, more than four GPUs in a lot, more than two GPUs loaded together, or H100 and newer cards. gpucheck finds NVLink peers by asking NVML for peer-to-peer status, so on an 8-GPU NVLink board it should find all 28 GPU pairs and copy between each, but that has not been seen on real hardware. Treat a full 8-GPU HGX run as unverified until one has been done.
 
 ## Extra checks
 
@@ -259,7 +299,7 @@ Physical damage is never tested. A lot's summary, and the lot and card pages, li
 - A single run is a snapshot. A run with no findings is a snapshot of one test, not a guarantee.
 - The extra checks (`--driver-errors`, `--answer-check`, `--memtest`, `--links`, `--burn-in`, `--together`, `--thorough`) have been run on real hardware once: two A100 SXM4 80GB cards with NVLink in a rented container (14 November 2026, driver 595.91, PyTorch 2.14, procedure and figures in `docs/smoke-rented-gpu.md`). On those working cards every check ran and none produced a finding; a plain run and a thorough run measured the same throughput; a fault provoked on purpose reached the driver error log; and that run found three faults in gpucheck itself, since fixed. What has not been run on real hardware: any card that actually fails a check (the failing cases are simulated only), a card without ECC, a card without NVLink, more than two cards at once, a burn-in longer than one hour (so the summarised storage of longer runs has only been tested on simulated cards), a driver that refuses the event log, and any model other than the A100 SXM4. Treat those as unverified.
 - The extra checks need a server that knows them. An older server still accepts the upload but drops the `checks` block and shows the new findings only as "findings this server does not recognise".
-- Real-hardware coverage of the standard run so far is one machine with four RTX 3090s, one A100 80GB and one machine with two A100 SXM4 80GB (November 2026, procedure in `docs/smoke-rented-gpu.md`). Lots on datacenter cards, machines with more than four GPUs, H100 and other models have not been run on real hardware; treat them as unverified.
+- Real-hardware coverage of the standard run so far is one machine with four RTX 3090s, one A100 80GB and one machine with two A100 SXM4 80GB (November 2026, procedure in `docs/smoke-rented-gpu.md`). Lots of more than four GPUs, all eight GPUs of a server, H100 and other models have not been run on real hardware; treat them as unverified. See [Full servers (HGX) and NVLink](#full-servers-hgx-and-nvlink).
 
 ## License
 
