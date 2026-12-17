@@ -1,6 +1,6 @@
 [project]
 name = "gpucheck-cli"
-version = "0.4.1"
+version = "0.4.2"
 description = "Open-source CLI that tests an NVIDIA GPU and writes a report a seller can hand to the buyer: throttling, power capping, memory errors, throughput"
 readme = "README.md"
 license = "Apache-2.0"
