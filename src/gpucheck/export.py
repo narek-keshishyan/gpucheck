@@ -296,7 +296,7 @@ td.k,th.k{width:24%;background:#f7f7f7;font-weight:600}
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
 .note{border:1px solid #bbb;background:#f7f7f7;padding:8px 10px;margin:10px 0}
 .small{font-size:12px;color:#333}
-table.files .k{width:11%}table.files th:nth-child(2){width:54%}table.files th:nth-child(3){width:11%}
+table.files .k{width:11%}table.files th:nth-child(2){width:48%}table.files th:nth-child(3){width:10%}
 table.files td{font-size:12px}table.files .mono{font-size:9.5px}
 table.speed{break-inside:avoid;page-break-inside:avoid}
 .finding{margin:4px 0 8px}.finding .code{font-weight:600}
@@ -383,7 +383,7 @@ def _summary(sources: list[Source], cards: list[Card]) -> str:
     rows = []
     for card in cards:
         row = [_e(card.gpu_index) if card.gpu_index is not None else "?", _e(card.model) if card.model is not None else "unknown",
-               f'<span class="mono">{_e(card.uuid_hash)}</span>' if card.uuid_hash else "could not be read"]
+               f'<span class="mono">{_e(card.uuid_hash)}</span>' if card.uuid_hash else "not recorded"]
         if serials:
             row.append(_e(card.serial) if card.serial else "not recorded")
         row += [_summary_cell(card, i, s) for i, s in enumerate(sources)]

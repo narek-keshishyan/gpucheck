@@ -149,6 +149,8 @@ def test_an_interrupted_lot_shows_the_cards_kept_and_the_ones_interrupted(tmp_pa
     rc, html = export(tmp_path, d)
     t = text_of(html)
     assert rc == 0 and t.count("not tested: interrupted") == 2
+    # a card the run never got to was not read at all: the report must not say it could not be read
+    assert "could not be read" not in t and t.count("not recorded") >= 1
 
 
 def test_a_lot_whose_run_was_killed_is_reported_as_not_finished(tmp_path):
