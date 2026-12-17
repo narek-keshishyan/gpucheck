@@ -244,6 +244,45 @@ def speed_facts(result: Any) -> dict | None:
             "payload": count(s.get("payload_bytes")) or None, "over_nvlink": over}
 
 
+def lot_speed(results: list) -> dict | None:
+    """Transfer speed over every card pair of a lot, from its cards' results: the number of
+    pairs and directions, and the lowest, median and highest GiB/s. Each direction is counted
+    once, from the card that sent. "over_nvlink" only if that holds for every card."""
+    rates: list[float] = []
+    ends = 0
+    over = True
+    for r in results:
+        f = speed_facts(r)
+        if not f:
+            continue
+        ends += len(f["pairs"])
+        over = over and f["over_nvlink"]
+        rates += [p["out"] for p in f["pairs"] if p["out"] is not None]
+    if not rates:
+        return None
+    rates.sort()
+    mid = len(rates) // 2
+    median = rates[mid] if len(rates) % 2 else (rates[mid - 1] + rates[mid]) / 2
+    return {"pairs": ends // 2, "directions": len(rates), "min_gib_s": rates[0], "median_gib_s": median,
+            "max_gib_s": rates[-1], "over_nvlink": over}
+
+
+def lot_speed_line(s: Any) -> str | None:
+    """The sentence for a lot's transfer speed, from what lot_speed returned (or lot.json holds)."""
+    if not isinstance(s, dict):
+        return None
+    lo, mid, hi = _num(s.get("min_gib_s")), _num(s.get("median_gib_s")), _num(s.get("max_gib_s"))
+    pairs, directions = count(s.get("pairs"), hi=4096), count(s.get("directions"), hi=8192)
+    if lo is None or mid is None or hi is None or not pairs or not directions or not 0 < lo <= mid <= hi <= MAX_GIB_S:
+        return None
+    span = speed_range({"min": lo, "median": mid, "max": hi})
+    where = f"across {_plural(pairs, 'card pair')} ({_plural(directions, 'direction')}), measured after the load"
+    if s.get("over_nvlink") is True:
+        return f"NVLink transfer speed {where}: {span}"
+    return (f"Copy speed between cards {where}: {span}; the NVLink data counters did not rise by the "
+            "amount sent on every card, so this is not reported as NVLink speed")
+
+
 def _rate(v: float) -> str:
     return f"{v:.1f}".rstrip("0").rstrip(".")
 

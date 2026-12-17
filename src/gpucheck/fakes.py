@@ -144,6 +144,7 @@ _PROFILES: dict[str, tuple[Callable[[], Iterator[TelemetrySample]], dict]] = {
     "nvlink_errors": (_healthy, {}),
     "nvlink_idle": (_healthy, {}),
     "nvlink_no_counter": (_healthy, {}),
+    "nvlink_slow": (_healthy, {}),
 }
 
 _BUSY_PROFILES = frozenset({"busy"})
@@ -180,6 +181,9 @@ _EXTRAS: dict[str, dict] = {
     # Links are fine, but copies to and from this card do not show on its NVLink data counter.
     "nvlink_no_counter": {"nvlink": [_nvlink_snapshot([True] * 4, _ZERO), _nvlink_snapshot([True] * 4, _ZERO)],
                           "transfer_off_nvlink": True},
+    # Links are fine and data arrives unchanged, but copies to and from this card are slow.
+    "nvlink_slow": {"nvlink": [_nvlink_snapshot([True] * 4, _ZERO), _nvlink_snapshot([True] * 4, _ZERO)],
+                    "link_gib_s": 0.5},
 }
 
 
@@ -254,6 +258,23 @@ def fake_transfer(a: "FakeAdapter", b: "FakeAdapter") -> dict:
         "mismatched_words": max(a.extras.get("transfer_mismatch", 0), b.extras.get("transfer_mismatch", 0)),
         "seconds": 0.1,
     }
+
+
+FAKE_LINK_GIB_S = 20.0
+SPEED_WARMUP_BYTES = GIB  # the first copy of a pair, which is not timed
+SPEED_BYTES = 4 * GIB  # timed each way at the full payload
+
+
+def fake_transfer_speed(a: "FakeAdapter", b: "FakeAdapter", repeats: int = 4) -> dict:
+    """One simulated speed measurement from card a to card b and back, in the shape
+    TorchTransfer.speed returns; what was sent shows on both cards' data counters."""
+    moved = repeats * SPEED_WARMUP_BYTES
+    sent = {id(a): moved + SPEED_WARMUP_BYTES, id(b): moved}
+    for card in (a, b):
+        if not card.extras.get("transfer_off_nvlink"):
+            card.transferred_kib += sent[id(card)] // 1024
+    rate = min(a.extras.get("link_gib_s", FAKE_LINK_GIB_S), b.extras.get("link_gib_s", FAKE_LINK_GIB_S))
+    return {"bytes": moved, "out_gib_s": rate, "in_gib_s": rate, "sent_src": sent[id(a)], "sent_dst": sent[id(b)]}
 
 
 class FakeAdapter:

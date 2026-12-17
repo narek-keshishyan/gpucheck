@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .adapter import GpuInventory, TelemetryAdapter
+from .coverage import lot_speed, lot_speed_line
 from .resultjson import canonical_dumps, run_id
 
 MAX_LOT_CARDS = 16
@@ -77,6 +78,9 @@ def lot_summary(
     }
     if together:
         summary["together"] = True
+    speed = lot_speed([c.result for c in cards if c.result is not None])
+    if speed is not None:  # only a lot whose card-to-card copies were timed has this key
+        summary["link_speed"] = speed
     return summary
 
 
@@ -267,6 +271,9 @@ def render_lot_table(summary: dict) -> str:
         else:
             detail = c["reason"] or ""
         out.append(f"  #{c['position']}  GPU {gpu}  {model}  {identity}  {c['outcome']}  {detail}")
+    speed = lot_speed_line(summary.get("link_speed"))
+    if speed:
+        out.append(f"{speed}. This is a measurement: it is not compared with any expected value.")
     return "\n".join(out) + "\n"
 
 

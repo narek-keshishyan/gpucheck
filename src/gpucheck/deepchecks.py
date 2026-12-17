@@ -416,6 +416,8 @@ class TorchAnswerCheck:
 # ---- card-to-card transfer -----------------------------------------------------------------
 
 TRANSFER_BYTES = 256 * MIB
+SPEED_CHUNK_BYTES = GIB  # the buffer one timed copy moves
+SPEED_REPEATS = 4  # timed copies per direction: 4 GiB each way
 
 
 class TorchTransfer:
@@ -425,9 +427,66 @@ class TorchTransfer:
     it was NVLink. The caller reads the cards' NVLink data counters around the copies for that.
     A short copy says nothing about how fast the link is or how it behaves under long traffic."""
 
-    def __init__(self, nbytes: int = TRANSFER_BYTES, seed: int = 0x6770636B) -> None:
+    def __init__(self, nbytes: int = TRANSFER_BYTES, seed: int = 0x6770636B, *,
+                 speed_chunk_bytes: int = SPEED_CHUNK_BYTES, speed_repeats: int = SPEED_REPEATS,
+                 clock=time.perf_counter) -> None:
         self._words = max(1, nbytes // WORD)
         self._seed = seed
+        self._speed_words = max(1, speed_chunk_bytes // WORD)
+        self._speed_repeats = max(1, speed_repeats)
+        self._clock = clock
+
+    @property
+    def speed_chunk_bytes(self) -> int:
+        return self._speed_words * WORD
+
+    def speed(self, src: int, dst: int, repeats: int | None = None) -> dict:
+        """Time copies of one buffer from card `src` to card `dst` and then back.
+
+        Each direction is `repeats` copies of the buffer into memory that is already allocated
+        on the other card, with both cards synchronised before the clock starts and before it
+        stops, so the time covers the copies and nothing else. One copy is made first and not
+        timed: the first copy between two cards also sets up the path between them.
+
+        Returns the bytes timed each way, GiB/s there ("out_gib_s") and back ("in_gib_s"), and
+        the bytes each card sent in all (the caller compares that with the NVLink data counters,
+        because this class does not know which path the copies took). A measurement only."""
+        t = _import_torch()
+        repeats = self._speed_repeats if repeats is None else max(1, repeats)
+        a_dev, b_dev = f"cuda:{src}", f"cuda:{dst}"
+        chunk = self._speed_words * WORD
+        g = t.Generator(device=a_dev)
+        g.manual_seed(self._seed + 64 * src + dst + 1)
+        a = b = None
+
+        def both() -> None:
+            _sync(t, a_dev)
+            _sync(t, b_dev)
+
+        def timed(source, target) -> float | None:
+            both()
+            t0 = self._clock()
+            for _ in range(repeats):
+                target.copy_(source)
+            both()
+            elapsed = self._clock() - t0
+            return repeats * chunk / GIB / elapsed if elapsed > 0 else None
+
+        try:
+            a = t.empty(self._speed_words, dtype=t.int64, device=a_dev).random_(generator=g)
+            b = t.empty(self._speed_words, dtype=t.int64, device=b_dev)
+            b.copy_(a)
+            both()
+            out = timed(a, b)
+            back = timed(b, a)
+        finally:
+            del a, b
+            try:
+                t.cuda.empty_cache()
+            except Exception as e:
+                warn_cleanup_failed(e)
+        return {"bytes": repeats * chunk, "out_gib_s": out, "in_gib_s": back,
+                "sent_src": (repeats + 1) * chunk, "sent_dst": repeats * chunk}
 
     def copy(self, src: int, dst: int) -> dict:
         t = _import_torch()

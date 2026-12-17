@@ -52,6 +52,12 @@ class Tensor:
                 device = a
         return Tensor(list(self.data), self.shape, dtype or self.dtype, str(device or self.device))
 
+    def copy_(self, other):
+        assert other.numel() == self.numel()
+        self.data = list(other.data)
+        copies.append((other.device, self.device))
+        return self
+
     def __int__(self) -> int:
         assert self.numel() == 1
         return int(self.data[0])
@@ -183,6 +189,7 @@ class _Cuda:
 
     def synchronize(self, device=None) -> None:
         self.synchronized += 1
+        copies.append(("sync", str(device)))
 
     def empty_cache(self) -> None:
         self.emptied += 1
@@ -194,11 +201,13 @@ class _Cuda:
 
 
 cuda = _Cuda()
+copies: list[tuple] = []  # every copy_ as (from device, to device) and every synchronize as ("sync", device), in order
 
 
 def reset() -> None:
     global cuda
     cuda = _Cuda()
+    copies.clear()
     faults.clear()
 
 

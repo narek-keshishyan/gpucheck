@@ -152,9 +152,12 @@ def test_linked_cards_copy_test_data_between_every_pair(tmp_path, capsys):
     rc, summary, cards = together(tmp_path, "nvlink,nvlink,nvlink")
     assert rc == 0 and [c["findings"] for c in summary["cards"]] == [[], [], []]
     for r in cards.values():
-        assert r["checks"]["nvlink"]["transfer"] == {
+        transfer = dict(r["checks"]["nvlink"]["transfer"])
+        speed = transfer.pop("speed")  # the timed copies: tests/test_link_speed.py
+        assert transfer == {
             "peers": 2, "peers_with_mismatch": 0, "bytes": 2 * (256 << 20), "mismatched_words": 0,
-            "nvlink_kib": 2 * (256 << 10)}
+            "nvlink_kib": speed["sent_bytes"] // 1024}  # the counter shows everything the card sent
+        assert speed["sent_bytes"] > 2 * (256 << 20)
     out = capsys.readouterr().out
     assert "Copying test data between 3 linked cards (3 pairs)..." in out
     assert "copied 512 MiB of test data to and from 2 other cards: it came back unchanged; the NVLink data counters rose during the copies" in out

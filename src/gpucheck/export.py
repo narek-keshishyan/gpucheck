@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from . import version as tool_version
-from .coverage import _BASE, _num, check_lines, count, not_covered, speed_facts, together_others
+from .coverage import (
+    _BASE, _num, check_lines, count, lot_speed, lot_speed_line, not_covered, speed_facts, together_others,
+)
 from .lot import ABORTED, NOT_TESTED, TESTED, lot_finished, read_lot
 from .report import _ABORT_TEXT, _MEASUREMENTS, _fmt, _pcie_link
 
@@ -285,6 +287,7 @@ td.k,th.k{width:24%;background:#f7f7f7;font-weight:600}
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
 .note{border:1px solid #bbb;background:#f7f7f7;padding:8px 10px;margin:10px 0}
 .small{font-size:12px;color:#333}
+table.files .k{width:13%}table.files th:nth-child(2){width:50%}table.files .mono{font-size:10.5px}
 .finding{margin:4px 0 8px}.finding .code{font-weight:600}
 .diff{font-weight:600;margin:8px 0}
 section.card{margin-top:28px}
@@ -356,6 +359,9 @@ def _summary(sources: list[Source], cards: list[Card]) -> str:
             bits.append("this lot did not finish (its run was stopped from outside), so the cards not reached "
                         "are recorded as not tested")
         out.append(f"<p>{'; '.join(bits)}.</p>")
+        speed = lot_speed_line(lot_speed([r.result for r in source.runs]))
+        if speed:
+            out.append(f"<p>{_e(speed)}. This is a measurement: it is not compared with any expected value.</p>")
     header = ["GPU", "Model", "Card identifier"]
     serials = any(c.serial for c in cards)
     if serials:

@@ -17,12 +17,12 @@ from pathlib import Path
 
 from .adapter import AdapterUnavailable, NvmlAdapter, gpu_count
 from .checks import BURN_IN_MIN_LOAD_S, RAN, CheckPlan, add_transfer, burn_in_report
-from .coverage import narrowed, not_covered_many
+from .coverage import _gib, narrowed, not_covered_many
 from . import version as tool_version
 from .diagnose import diagnose
-from .deepchecks import ANSWER_QUICK_S, ANSWER_S, TorchAnswerCheck, TorchMemtest, TorchTransfer
+from .deepchecks import ANSWER_QUICK_S, ANSWER_S, SPEED_REPEATS, TorchAnswerCheck, TorchMemtest, TorchTransfer
 from .export import ExportError, write_report
-from .fakes import fake_answer, fake_memtest, fake_transfer, make_fakes
+from .fakes import fake_answer, fake_memtest, fake_transfer, fake_transfer_speed, make_fakes
 from .lot import (
     MAX_LABEL_LEN,
     ABORTED,
@@ -604,10 +604,18 @@ def _links_now(adapter) -> dict | None:
         return None
 
 
+SPEED_STEP_BUDGET_S = 150.0  # what timing every pair may take in all before the payload is reduced
+_speed_clock = time.monotonic
+
+
 def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> dict[int, dict]:
     """After an all-at-once run with --links: copy test data between every pair of cards that
-    finished, have active NVLink links, and that NVML reports as NVLink peers. Returns, by
-    position, each such card's "nvlink" entry with the copies added.
+    finished, have active NVLink links, and that NVML reports as NVLink peers, compare it, and
+    time larger copies each way. Returns, by position, each such card's "nvlink" entry with the
+    copies and the speeds added.
+
+    The speeds are measurements only: nothing here judges them. Every pair is timed; when the
+    step would run long, the later pairs move less data and a line says so.
 
     A pair NVML does not report as linked is not copied between, and a card with no linked peer
     gets no transfer entry: nothing was checked, which is not a pass."""
@@ -629,7 +637,10 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
     before = {pos: _links_now(adapters[pos]) for pos in involved}
     copier = None if args.fake else TorchTransfer()
     totals = {pos: {"peers": 0, "peers_with_mismatch": 0, "bytes": 0, "mismatched_words": 0} for pos in involved}
-    for i, j in pairs:
+    speeds: dict[int, list[dict]] = {pos: [] for pos in involved}
+    sent = {pos: 0 for pos in involved}  # every byte a card sent to another during this step
+    repeats, per_pair_s = SPEED_REPEATS, SPEED_STEP_BUDGET_S / len(pairs)
+    for n, (i, j) in enumerate(pairs):
         try:
             if copier is None:
                 out = fake_transfer(adapters[i], adapters[j])
@@ -644,10 +655,38 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
             totals[pos]["bytes"] += out["bytes"]
             totals[pos]["mismatched_words"] += out["mismatched_words"]
             totals[pos]["peers_with_mismatch"] += 1 if out["mismatched_words"] else 0
+            sent[pos] += out["bytes"]  # there and back: each card sent it once
+        t0 = _speed_clock()
+        try:
+            if copier is None:
+                sp = fake_transfer_speed(adapters[i], adapters[j], repeats)
+            else:
+                sp = copier.speed(gpu_indices[i], gpu_indices[j], repeats)
+        except Exception as e:  # this pair then has no speed; its compared copy stands
+            print(_one_line(f"warning: the speed measurement between GPU {gpu_indices[i]} and GPU {gpu_indices[j]} "
+                            f"failed ({type(e).__name__}: {e})"), file=sys.stderr)
+            continue
+        took = _speed_clock() - t0
+        speeds[i].append({"peer": gpu_indices[j], "bytes": sp["bytes"],
+                          "out_gib_s": sp["out_gib_s"], "in_gib_s": sp["in_gib_s"]})
+        speeds[j].append({"peer": gpu_indices[i], "bytes": sp["bytes"],
+                          "out_gib_s": sp["in_gib_s"], "in_gib_s": sp["out_gib_s"]})
+        sent[i] += sp["sent_src"]
+        sent[j] += sp["sent_dst"]
+        if took > per_pair_s and repeats > 1 and n + 1 < len(pairs):
+            fewer = max(1, int(repeats * per_pair_s / took))
+            if fewer < repeats:
+                chunk = sp["bytes"] // repeats
+                repeats = fewer
+                _say(f"note: to keep this step short, the remaining pairs are timed with {_gib(repeats * chunk)} each way")
     merged = {}
     for pos in involved:
         if totals[pos]["peers"]:
-            merged[pos] = add_transfer(measured[pos].run.checks["nvlink"], before[pos], _links_now(adapters[pos]), totals[pos])
+            transfer = dict(totals[pos])
+            if speeds[pos]:
+                transfer["speed"] = {"payload_bytes": min(p["bytes"] for p in speeds[pos]),
+                                     "sent_bytes": sent[pos], "pairs": speeds[pos]}
+            merged[pos] = add_transfer(measured[pos].run.checks["nvlink"], before[pos], _links_now(adapters[pos]), transfer)
     return merged
 
 

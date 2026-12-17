@@ -105,3 +105,193 @@ def test_the_not_covered_note_says_speed_was_measured_after_the_load_and_never_j
     assert "The transfer speed was measured after the load, not during it, and is not compared with any expected value." in note
     assert "transfer speed" not in not_covered(result_with(None, nvlink_kib=2 * (256 << 10)))
     assert "transfer speed" not in not_covered(result_with(SPEED, nvlink_kib=0))
+
+
+# ---- the measurement itself, on the PyTorch stand-in ---------------------------------------
+
+
+@pytest.fixture
+def torch(monkeypatch):
+    minitorch.reset()
+    monkeypatch.setitem(sys.modules, "torch", minitorch)
+    return minitorch
+
+
+class Clock:
+    """Advances by `step` seconds at every reading."""
+
+    def __init__(self, step):
+        self.t, self.step, self.readings = 0.0, step, 0
+
+    def __call__(self):
+        self.t += self.step
+        self.readings += 1
+        return self.t
+
+
+def test_speed_times_each_direction_with_the_cards_synchronised_before_and_after(torch):
+    from gpucheck.deepchecks import TorchTransfer
+
+    clock = Clock(0.5)
+    out = TorchTransfer(speed_chunk_bytes=GIB // 1024, speed_repeats=4, clock=clock).speed(1, 3)
+    moved = 4 * (GIB // 1024)
+    assert out["bytes"] == moved
+    assert out["out_gib_s"] == pytest.approx(moved / GIB / 0.5) and out["in_gib_s"] == pytest.approx(moved / GIB / 0.5)
+    assert clock.readings == 4  # two per direction: nothing else is inside the timed part
+    a, b = "cuda:1", "cuda:3"
+    sync = [("sync", a), ("sync", b)]
+    assert torch.copies == [
+        (a, b), *sync,                      # a first copy that is not timed
+        *sync, *[(a, b)] * 4, *sync,        # there
+        *sync, *[(b, a)] * 4, *sync,        # and back
+    ]
+    # the first, untimed copy is counted as sent, so the counters can be compared with it
+    assert (out["sent_src"], out["sent_dst"]) == (moved + GIB // 1024, moved)
+    assert torch.cuda.emptied == 1
+
+
+def test_speed_releases_its_memory_when_a_copy_fails(torch, monkeypatch):
+    from gpucheck.deepchecks import TorchTransfer
+
+    def boom(self, other):
+        raise RuntimeError("CUDA error: uncorrectable NVLink error")
+
+    monkeypatch.setattr(minitorch.Tensor, "copy_", boom)
+    with pytest.raises(RuntimeError):
+        TorchTransfer(speed_chunk_bytes=800).speed(0, 1)
+    assert torch.cuda.emptied == 1
+
+
+def test_a_clock_that_does_not_advance_gives_no_speed_rather_than_a_division_error(torch):
+    from gpucheck.deepchecks import TorchTransfer
+
+    out = TorchTransfer(speed_chunk_bytes=800, clock=lambda: 1.0).speed(0, 1)
+    assert out["out_gib_s"] is None and out["in_gib_s"] is None
+
+
+def test_the_default_payload_moves_at_least_two_gib_each_way():
+    from gpucheck import deepchecks
+
+    assert deepchecks.SPEED_CHUNK_BYTES * deepchecks.SPEED_REPEATS >= 2 * GIB
+
+
+# ---- from the command line -----------------------------------------------------------------
+
+
+def together(tmp_path, fake, *flags, name="lot"):
+    d = tmp_path / name
+    rc = main(["--fake", fake, "--offline", "--quick", "--together", "--links", "--lot-dir", str(d), *flags])
+    summary = json.loads((d / "lot.json").read_text())
+    return rc, summary, {c["position"]: json.loads((d / c["file"]).read_text()) for c in summary["cards"] if c["file"]}
+
+
+def test_every_pair_and_direction_gets_a_speed(tmp_path, capsys):
+    from gpucheck.fakes import FAKE_LINK_GIB_S, SPEED_BYTES, SPEED_WARMUP_BYTES, TRANSFER_BYTES
+
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink,nvlink")
+    assert rc == 0 and [c["findings"] for c in summary["cards"]] == [[], [], []]
+    for pos, r in cards.items():
+        t = r["checks"]["nvlink"]["transfer"]
+        speed = t["speed"]
+        assert [p["peer"] for p in speed["pairs"]] == [i for i in range(3) if i != pos]
+        assert all(p["out_gib_s"] == FAKE_LINK_GIB_S and p["in_gib_s"] == FAKE_LINK_GIB_S for p in speed["pairs"])
+        assert speed["payload_bytes"] == SPEED_BYTES
+        # everything the card sent: the compared copy and the timed copies to both peers, and the
+        # untimed first copy of each pair it started
+        starts = 2 - pos
+        assert speed["sent_bytes"] == 2 * (TRANSFER_BYTES + SPEED_BYTES) + starts * SPEED_WARMUP_BYTES
+        assert t["nvlink_kib"] == speed["sent_bytes"] // 1024
+        assert t["bytes"] == 2 * TRANSFER_BYTES and t["mismatched_words"] == 0  # the compared copy, as before
+    out = capsys.readouterr().out
+    assert "NVLink transfer speed, measured after the load with 4 GiB each way per card pair: 20 GiB/s with 2 other cards" in out
+    assert "NVLink transfer speed across 3 card pairs (6 directions), measured after the load: 20 GiB/s" in out
+    assert summary["link_speed"] == {"pairs": 3, "directions": 6, "min_gib_s": 20.0, "median_gib_s": 20.0,
+                                     "max_gib_s": 20.0, "over_nvlink": True}
+
+
+def test_a_slow_link_is_a_figure_and_never_a_finding(tmp_path, capsys):
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink_slow,nvlink")
+    assert rc == 0 and [c["findings"] for c in summary["cards"]] == [[], [], []]
+    assert summary["link_speed"]["min_gib_s"] == 0.5 and summary["link_speed"]["max_gib_s"] == 20.0
+    assert summary["link_speed"]["median_gib_s"] == statistics.median([0.5, 0.5, 0.5, 0.5, 20.0, 20.0])
+    assert {p["peer"]: p["out_gib_s"] for p in cards[0]["checks"]["nvlink"]["transfer"]["speed"]["pairs"]} == {1: 0.5, 2: 20.0}
+    out = capsys.readouterr().out
+    assert "across 3 card pairs (6 directions), measured after the load: 0.5 to 20 GiB/s (median 0.5)" in out
+
+
+def test_copies_that_do_not_show_on_the_counters_are_not_called_nvlink_speed(tmp_path, capsys):
+    rc, summary, cards = together(tmp_path, "nvlink_no_counter,nvlink_no_counter")
+    assert cards[0]["checks"]["nvlink"]["transfer"]["speed"]["pairs"][0]["out_gib_s"] == 20.0
+    assert summary["link_speed"]["over_nvlink"] is False
+    out = capsys.readouterr().out
+    assert "NVLink transfer speed" not in out
+    assert "Copy speed between cards across 1 card pair (2 directions), measured after the load: 20 GiB/s" in out
+    assert "not reported as NVLink speed" in out
+    assert "data transfer over links between GPUs, or physical damage." in out
+
+
+def test_a_speed_measurement_that_fails_is_warned_about_and_the_compared_copy_is_kept(tmp_path, monkeypatch, capsys):
+    def boom(a, b, repeats):
+        raise RuntimeError("CUDA error: out of memory")
+
+    monkeypatch.setattr(cli, "fake_transfer_speed", boom)
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink")
+    t = cards[0]["checks"]["nvlink"]["transfer"]
+    assert rc == 0 and "speed" not in t and t["peers"] == 1 and t["mismatched_words"] == 0
+    assert "link_speed" not in summary
+    c = capsys.readouterr()
+    assert "warning: the speed measurement between GPU 0 and GPU 1 failed (RuntimeError: CUDA error" in c.err
+    assert "transfer speed" not in c.out
+
+
+def test_a_sequential_lot_and_a_run_without_links_measure_no_speed(tmp_path):
+    d = tmp_path / "seq"
+    main(["--fake", "nvlink,nvlink", "--offline", "--quick", "--links", "--lot-dir", str(d)])
+    assert "transfer" not in json.loads((d / "gpu0.json").read_text())["checks"]["nvlink"]
+    assert "link_speed" not in json.loads((d / "lot.json").read_text())
+
+
+def test_a_mismatch_is_still_a_finding_and_speed_is_still_measured(tmp_path):
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink_errors")
+    assert all("LINK_TRANSFER_MISMATCH" in c["findings"] for c in summary["cards"])
+    assert cards[0]["checks"]["nvlink"]["transfer"]["speed"]["pairs"][0]["peer"] == 1
+
+
+def test_when_the_step_would_run_long_the_payload_is_reduced_and_no_pair_is_skipped(tmp_path, monkeypatch, capsys):
+    from gpucheck import fakes
+
+    monkeypatch.setattr(cli, "SPEED_STEP_BUDGET_S", 6.0)  # three pairs: two seconds each
+    ticks = iter(range(0, 10_000, 5))  # every pair takes five seconds
+    monkeypatch.setattr(cli, "_speed_clock", lambda: float(next(ticks)))
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink,nvlink")
+    assert summary["link_speed"]["pairs"] == 3
+    sizes = [[p["bytes"] for p in cards[i]["checks"]["nvlink"]["transfer"]["speed"]["pairs"]] for i in range(3)]
+    assert sizes[0][0] == fakes.SPEED_BYTES and sizes[1][1] < fakes.SPEED_BYTES  # the first pair is full size
+    assert cards[2]["checks"]["nvlink"]["transfer"]["speed"]["payload_bytes"] == min(sizes[2])
+    assert "to keep this step short, the remaining pairs are timed with" in capsys.readouterr().out
+
+
+def test_the_export_shows_each_pairs_speed_and_the_range_for_the_server(tmp_path):
+    d = tmp_path / "lot"
+    main(["--fake", "nvlink,nvlink_slow,nvlink", "--offline", "--quick", "--together", "--links", "--lot-dir", str(d)])
+    out = tmp_path / "r.html"
+    assert main(["--export", str(d), "--out", str(out)]) == 0
+    import html as h
+    import re
+
+    t = " ".join(h.unescape(re.sub(r"<[^>]+>", " ", out.read_text())).split())
+    assert "NVLink transfer speed across 3 card pairs (6 directions), measured after the load: 0.5 to 20 GiB/s (median 0.5)" in t
+    assert "NVLink transfer speed, measured after the load" in t
+    assert "Other card From this card to it From it to this card GPU 1 0.5 GiB/s 0.5 GiB/s GPU 2 20 GiB/s 20 GiB/s" in t
+    assert "no expected value" in t or "not compared with any expected value" in t
+
+
+def test_a_lot_made_before_speed_existed_still_exports_and_uploads_as_before(tmp_path, capsys):
+    from gpucheck.lot import lot_request, read_lot
+
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink")
+    d = tmp_path / "lot"
+    body = lot_request(*read_lot(d))
+    assert body["results"][0]["checks"]["nvlink"]["transfer"]["speed"]["pairs"]  # additive: inside "checks" only
+    assert set(body["results"][0]) == {"schema_version", "inventory", "preflight", "config", "metrics", "findings",
+                                       "samples", "aborted", "timing", "lot", "checks"}
