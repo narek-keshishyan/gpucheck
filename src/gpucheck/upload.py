@@ -9,7 +9,7 @@ import urllib.request
 from dataclasses import dataclass
 
 from .lot import lot_request
-from .resultjson import canonical_dumps, run_id
+from .resultjson import canonical_dumps, for_upload, run_id
 
 
 @dataclass(frozen=True)
@@ -169,11 +169,12 @@ def upload(result: dict, server: str, timeout_s: float = 20, api_key: str | None
     if (refused := _refusal(server, api_key)) is not None:
         return UploadOutcome(False, None, None, None, refused)
     try:
+        sent = for_upload(result)  # the header names what is sent, not the local file
         req = urllib.request.Request(
             f"{server.rstrip('/')}/v1/runs",
-            data=canonical_dumps(result).encode(),
+            data=canonical_dumps(sent).encode(),
             method="POST",
-            headers=_headers(api_key, {"X-Run-Id": run_id(result)}),
+            headers=_headers(api_key, {"X-Run-Id": run_id(sent)}),
         )
         with _open(req, timeout_s) as resp:
             body = json.loads(resp.read().decode())

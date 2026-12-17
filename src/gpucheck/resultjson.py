@@ -101,6 +101,21 @@ def build_result(
     return result
 
 
+LOCAL_TIMING_KEYS = ("gpucheck_version",)  # written to the local file, never uploaded
+
+
+def for_upload(result: dict) -> dict:
+    """The result as an upload carries it: without the fields that stay on the machine.
+
+    The gpucheck version that made a result is kept in the local file for the exported report.
+    An upload contains exactly what it contained before that field existed. The caller's dict
+    is not changed."""
+    timing = result.get("timing")
+    if not isinstance(timing, dict) or not any(k in timing for k in LOCAL_TIMING_KEYS):
+        return result
+    return {**result, "timing": {k: v for k, v in timing.items() if k not in LOCAL_TIMING_KEYS}}
+
+
 def canonical_dumps(d: dict) -> str:
     return json.dumps(
         _normalize(d), sort_keys=True, separators=(",", ":"), allow_nan=False

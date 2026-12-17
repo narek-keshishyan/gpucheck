@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+from gpucheck.resultjson import canonical_dumps, for_upload  # noqa: F401
 from gpucheck.cli import main
 
 LOT_OK = {"lot_id": "x", "url": "https://x.test/l/abc", "runs": [
@@ -58,7 +59,8 @@ def test_lot_is_uploaded_in_one_request(server, tmp_path, capsys):
     assert path == "/v1/lots" and headers["Authorization"] == "Bearer gpk_secret"
     assert body["lot"] == {"lot_id": summary["lot_id"], "size": 2, "label": None}
     assert [r["lot"]["position"] for r in body["results"]] == [0]
-    assert body["results"][0] == json.loads((d / "gpu0.json").read_text())
+    # the card file as it is on disk, less the field that stays local (the gpucheck version)
+    assert body["results"][0] == for_upload(json.loads((d / "gpu0.json").read_text()))
     (u,) = body["untested"]
     assert u["position"] == 1 and "GPU busy" in u["reason"] and set(u) == {
         "position", "gpu_index", "model_name", "uuid_hash", "serial", "reason"}

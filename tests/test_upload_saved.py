@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from gpucheck.resultjson import canonical_dumps, for_upload  # noqa: F401
 from gpucheck import cli
 from gpucheck.cli import main
 from test_lot_upload import LOT_OK, server  # noqa: F401  (server is a fixture)
@@ -32,12 +33,13 @@ def test_upload_saved_lot(server, tmp_path, capsys):
     assert "Lot page: https://x.test/l/abc" in out and "Delete tokens were saved" in out
 
 
-def test_upload_saved_single_result_sends_the_exact_bytes(server, tmp_path, capsys):
+def test_upload_saved_single_result_sends_the_file_less_the_local_only_field(server, tmp_path, capsys):
     out = _single(tmp_path)
     server["body"] = json.dumps(RUN_OK).encode()
     assert main(["--upload-saved", str(out), "--server", server["url"]]) == 0
     path, _, raw = server["requests"][0]
-    assert path == "/v1/runs" and raw == out.read_text().encode()
+    assert path == "/v1/runs" and raw == canonical_dumps(for_upload(json.loads(out.read_text()))).encode()
+    assert json.loads(raw)["timing"].keys() == {"started_utc", "ended_utc", "settle_s"}  # as before 0.4.0
     assert "Result page: https://x.test/r/abc" in capsys.readouterr().out
 
 

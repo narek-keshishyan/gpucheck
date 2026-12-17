@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+from gpucheck.resultjson import canonical_dumps, for_upload  # noqa: F401
 from gpucheck.cli import main
 from gpucheck.resultjson import canonical_dumps, run_id
 from gpucheck.upload import UploadOutcome, upload, upload_lot
@@ -114,7 +115,8 @@ def test_cli_yes_upload_prints_url_and_token(server, tmp_path, capsys):
     text = capsys.readouterr().out
     assert OK_BODY["url"] in text and "tok123" in text
     assert "save this token to delete the page later" in text
-    assert server["requests"][0][2] == out.read_text().encode()
+    # the saved file, less the field that stays local (the gpucheck version)
+    assert server["requests"][0][2] == canonical_dumps(for_upload(json.loads(out.read_text()))).encode()
 
 
 def test_cli_null_grade_prints_insufficient_reference(server, tmp_path, capsys):
@@ -137,7 +139,7 @@ def test_dry_run_sends_nothing(server, tmp_path, capsys):
     assert rc == 0
     assert server["requests"] == []
     printed = capsys.readouterr().out
-    assert canonical_dumps(json.loads(out.read_text())) in printed
+    assert canonical_dumps(for_upload(json.loads(out.read_text()))) in printed
 
 
 def test_non_tty_no_prompt_no_upload(server, tmp_path, capsys, monkeypatch):

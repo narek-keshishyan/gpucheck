@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .adapter import GpuInventory, TelemetryAdapter
 from .coverage import lot_speed, lot_speed_line
-from .resultjson import canonical_dumps, run_id
+from .resultjson import canonical_dumps, for_upload, run_id
 
 MAX_LOT_CARDS = 16
 MAX_LABEL_LEN = 80
@@ -149,7 +149,7 @@ def lot_request(summary: dict, results: list[dict]) -> dict:
     """The body of a lot upload: the lot, its per-card results and the cards that were not tested."""
     return {
         "lot": {"lot_id": summary["lot_id"], "size": summary["size"], "label": summary["label"]},
-        "results": results,
+        "results": [for_upload(r) for r in results],
         "untested": untested_entries(summary),
     }
 

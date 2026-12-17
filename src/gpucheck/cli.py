@@ -47,7 +47,7 @@ from .lot import (
 from .load import LoadUnavailable, TorchGemmLoad
 from .metrics import derive
 from .report import render_report
-from .resultjson import build_result, canonical_dumps
+from .resultjson import build_result, canonical_dumps, for_upload
 from .run import INTERRUPTED as RUN_INTERRUPTED
 from .run import THERMAL_MARGIN_C, UNKNOWN_GPU_THERMAL_LIMIT_C, NullLoad, RunConfig, execute_run
 from .specs import lookup
@@ -1171,7 +1171,7 @@ def _confirm(server: str, what: str = "result") -> bool:
 
 def _maybe_upload(result: dict, args, challenge: dict | None = None, api_key: str | None = None) -> None:
     if args.dry_run:
-        print(canonical_dumps(result))
+        print(canonical_dumps(for_upload(result)))
         return
     server = args.server or DEFAULT_SERVER
     later = f"gpucheck --upload-saved {args.json}"
