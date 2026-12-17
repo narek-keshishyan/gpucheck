@@ -284,3 +284,12 @@ Bugs found, all fixed and each with a test that fails without the fix:
 5. The report said a card's identifier "could not be read" for cards an interrupted run never reached; it now says "not recorded".
 
 What was not done: an 8-GPU server of H100 cards; a standard-length run or the interruption cases on H200; a link that is slow or faulty (the speed figures here are all from healthy links, so nothing is known about what a bad one looks like in them); a card that fails the copy; a burn-in on eight cards; an upload of any of these results (everything ran with `--offline`); printing the report from a browser other than Chrome. The standard run's wait between cards and the memory test's time on an 80GB card are in the table; the 40GB figures are the first for that card.
+
+### Changed after this run (0.4.2, 17 December 2026)
+
+Four changes were made after the machines were returned. They are covered by tests with simulated cards and have **not** been run on real hardware; check them on the next rented machine:
+
+- An all-at-once lot with `--links` now writes its card files before the copies begin, so the `kill -9` case in step 4 should leave eight card files without copy results and `"finished": false`, not only `lot.json`.
+- `MEMORY_ERRORS` is a warning, not bad, when the only evidence is rows remapped after correctable errors (the GPU 3 case in the table above). The result records how many remapped rows followed uncorrectable errors (`inventory.remapped_rows_uncorrectable`); compare it with `nvidia-smi -q -d ROW_REMAPPER`.
+- A100 SXM4 40GB and H200 are in the model table, from NVIDIA's published power and throughput figures; their temperature limit and clock are taken from the 80GB A100 and the H100. On those cards "Throughput vs. datasheet" should now be filled in (about 0.86 and 0.70 by the figures above) with no new finding on a healthy card.
+- A run's ID no longer covers the local-only version field, so the IDs in `lot.json` equal the IDs the server gives the same results. Lots written by 0.4.0 and 0.4.1 still read.

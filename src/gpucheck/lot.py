@@ -14,7 +14,7 @@ from pathlib import Path
 
 from .adapter import GpuInventory, TelemetryAdapter
 from .coverage import lot_speed, lot_speed_line
-from .resultjson import canonical_dumps, for_upload, run_id
+from .resultjson import canonical_dumps, for_upload, run_id, whole_file_id
 
 MAX_LOT_CARDS = 16
 MAX_LABEL_LEN = 80
@@ -197,7 +197,7 @@ def read_lot(directory: Path) -> tuple[dict, list[dict]]:
         result = load(directory / name, "card file")
         if not isinstance(result, dict):
             raise ValueError(f"card file {directory / name} is not a gpucheck result")
-        if run_id(result) != card.get("run_id"):
+        if card.get("run_id") not in (run_id(result), whole_file_id(result)):  # the second: lots made by 0.4.0 and 0.4.1
             raise ValueError(f"card file {directory / name} was changed after the run; it will not be uploaded")
         results.append(result)
     return summary, results

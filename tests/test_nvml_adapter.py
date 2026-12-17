@@ -283,3 +283,8 @@ def test_an_old_pynvml_left_behind_by_an_upgrade_does_not_warn_through_gpucheck(
     )
     out = subprocess.run([sys.executable, "-W", "error::FutureWarning", "-c", code], capture_output=True, text=True)
     assert out.returncode != 0 and "something else" in out.stderr and "pynvml package" not in out.stderr
+
+
+def test_rows_remapped_after_uncorrectable_errors_are_kept_apart(monkeypatch):
+    inv = adapter(monkeypatch, modern(remap=(2, 1, True, False))).inventory()
+    assert inv.remapped_rows == 3 and inv.remapped_rows_uncorrectable == 1

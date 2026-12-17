@@ -519,3 +519,40 @@ def test_lifetime_corrected_errors_alone_are_not_a_finding():
 def test_memory_not_checked_absent_when_a_lifetime_count_is_known(field):
     m = healthy(ecc_delta=None, telemetry_gaps=["ecc_volatile"])
     assert "MEMORY_NOT_CHECKED" not in codes(diagnose(m, PF, _bare(**{field: 0}), SPEC))
+
+
+# ---- remapped rows: repaired after a correctable error, or not ------------------------------
+
+
+def test_rows_remapped_after_correctable_errors_only_are_a_warning_not_bad():
+    """One row remapped after a correctable error is the card's own repair. A real A100 in a
+    rented server showed exactly this, and "bad" overstated it."""
+    card = replace(inv(remapped=1), remapped_rows_uncorrectable=0, row_remap_failure=False)
+    f = find(diagnose(healthy(), PF, card, SPEC), "MEMORY_ERRORS")
+    assert (f.severity, f.confidence) == ("warn", "high")
+    assert f.message == (
+        "1 memory row(s) were remapped after correctable errors. The card repaired them with spare rows; "
+        "it has recorded no uncorrected memory error and no failed remapping."
+    )
+
+
+@pytest.mark.parametrize("change", [
+    dict(remapped_rows_uncorrectable=1),            # a row lost to an uncorrectable error
+    dict(remapped_rows_uncorrectable=None),         # the split is not known: do not assume the mild case
+    dict(remapped_rows_uncorrectable=0, row_remap_failure=True),
+    dict(remapped_rows_uncorrectable=0, ecc_aggregate_uncorrected=2),
+])
+def test_remapped_rows_stay_bad_when_anything_else_points_at_memory(change):
+    f = find(diagnose(healthy(), PF, replace(inv(remapped=1), **change), SPEC), "MEMORY_ERRORS")
+    assert f.severity == "bad" and "The card has recorded memory errors." in f.message
+
+
+def test_remapped_rows_stay_bad_when_errors_rose_during_the_run():
+    card = replace(inv(remapped=1), remapped_rows_uncorrectable=0)
+    assert find(diagnose(healthy(ecc_delta=1), PF, card, SPEC), "MEMORY_ERRORS").severity == "bad"
+
+
+def test_rows_remapped_after_uncorrectable_errors_are_named():
+    card = replace(inv(remapped=3), remapped_rows_uncorrectable=2)
+    f = find(diagnose(healthy(), PF, card, SPEC), "MEMORY_ERRORS")
+    assert "3 memory row(s) were remapped, 2 of them after uncorrectable errors" in f.message

@@ -49,6 +49,7 @@ MANIFEST_FIELDS = (
     "pcie_link_under_load",
     "ecc_aggregate_corrected",
     "ecc_aggregate_uncorrected",
+    "remapped_rows_uncorrectable",
     "serial",
 )
 
@@ -123,4 +124,11 @@ def canonical_dumps(d: dict) -> str:
 
 
 def run_id(d: dict) -> str:
+    """A run's ID: computed from what an upload carries, so the ID in lot.json is the ID of the
+    result page. The fields that stay local (the gpucheck version) are not part of it."""
+    return hashlib.sha256(canonical_dumps(for_upload(d)).encode()).hexdigest()[:16]
+
+
+def whole_file_id(d: dict) -> str:
+    """The ID gpucheck 0.4.0 and 0.4.1 wrote to lot.json: computed over every field of the file."""
     return hashlib.sha256(canonical_dumps(d).encode()).hexdigest()[:16]

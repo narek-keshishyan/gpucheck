@@ -36,6 +36,7 @@ class GpuInventory:
     fractional: bool
     retired_pages: int | None
     remapped_rows: int | None  # correctable + uncorrectable
+    remapped_rows_uncorrectable: int | None = None  # the part of remapped_rows that followed uncorrectable errors
     row_remap_pending: bool | None = None
     row_remap_failure: bool | None = None
     gpu_index: int | None = None
@@ -371,6 +372,7 @@ class NvmlAdapter(TelemetryAdapter):
             fractional=False,
             retired_pages=len(retired) if retired is not None else None,
             remapped_rows=None if None in rows else rows[0] + rows[1],
+            remapped_rows_uncorrectable=None if None in rows else rows[1],
             row_remap_pending=bool(remap[2]) if remap_ok else None,
             row_remap_failure=bool(remap[3]) if remap_ok else None,
             gpu_index=self._index,

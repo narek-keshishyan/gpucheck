@@ -893,8 +893,13 @@ def _join(done: list, timeout_s: float | None = None) -> None:
             e.wait(0.1)
 
 
-def _run_together(adapters, args, gpu_indices: list[int], lot_ref: dict) -> tuple[list[CardOutcome], bool]:
+def _run_together(adapters, args, gpu_indices: list[int], lot_ref: dict,
+                  checkpoint=None) -> tuple[list[CardOutcome], bool]:
     """Load every card of the lot at the same time. Returns (the cards in position order, interrupted).
+
+    `checkpoint(cards)` is called with every card's outcome once the loads have ended and before
+    the copies between cards begin, so that what was measured is on disk if the process dies
+    during the copies. It is not called when there are no copies to make.
 
     Each card runs the ordinary single-card run in its own thread: the same idle baseline (every
     card idle), then the loads start together. The first Ctrl-C stops every card at its next
@@ -939,20 +944,28 @@ def _run_together(adapters, args, gpu_indices: list[int], lot_ref: dict) -> tupl
     # failed to start, and not one still waiting at the gate when the lot was interrupted. A
     # card whose thread never came back still counts: the others were loaded alongside it.
     loaded = gate.loaded
+
+    def outcomes(transfers: dict[int, dict]) -> list[CardOutcome]:
+        cards = []
+        for pos, m in enumerate(measured):
+            if isinstance(m, _Measured):
+                m = _together_outcome(m, {**lot_ref, "position": pos}, loaded, transfers.get(pos))
+            elif m is None:  # its thread never came back
+                m = CardOutcome(pos, gpu_indices[pos], None, NOT_TESTED, "did not stop after the interrupt", None)
+            cards.append(m)
+        return cards
+
     transfers: dict[int, dict] = {}
     if _plan(args).links and not interrupted:
+        if checkpoint is not None:
+            checkpoint(outcomes({}))
         try:
             transfers, interrupted = _transfer_phase(adapters, measured, gpu_indices, args)
         except KeyboardInterrupt:  # during the first copies: a pair not copied is not reported
             interrupted = True
-    cards = []
-    for pos, m in enumerate(measured):
-        if isinstance(m, _Measured):
-            m = _together_outcome(m, {**lot_ref, "position": pos}, loaded, transfers.get(pos))
-        elif m is None:  # its thread never came back
-            m = CardOutcome(pos, gpu_indices[pos], None, NOT_TESTED, "did not stop after the interrupt", None)
-        cards.append(m)
-        _say(_progress_line(m))
+    cards = outcomes(transfers)
+    for card in cards:
+        _say(_progress_line(card))
     return cards, interrupted
 
 
@@ -1016,12 +1029,21 @@ def _main_lot(adapters, args, gpu_indices: list[int], api_key: str | None = None
         print(f"gpucheck: cannot write to {directory}: {e}", file=sys.stderr)
         return EXIT_REFUSED
 
+    def before_copies(measured_cards: list[CardOutcome]) -> None:
+        """Put what every card measured on disk before the copies between cards begin."""
+        cards[:] = measured_cards
+        try:
+            save(False, NOT_REACHED)
+        except OSError as e:  # retried at the end; the results stay in memory
+            print(f"warning: could not save the cards to {directory} before the copies: {e}", file=sys.stderr)
+
     interrupted = False
     if args.together:
         try:
-            together, interrupted = _run_together(adapters, args, gpu_indices, lot_ref)
-            cards.extend(together)
-        except KeyboardInterrupt:  # a second Ctrl-C: nothing is kept
+            together, interrupted = _run_together(adapters, args, gpu_indices, lot_ref, before_copies)
+            cards[:] = together  # the final outcomes, with the copies: they replace the early files
+            saved.clear()
+        except KeyboardInterrupt:  # a second Ctrl-C: nothing more is kept
             interrupted = True
     for pos, adapter in enumerate(adapters if not args.together else []):
         try:

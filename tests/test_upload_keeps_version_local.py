@@ -63,3 +63,41 @@ def test_a_single_dry_run_prints_what_would_be_sent(tmp_path, capsys):
     main(["--fake", "healthy", "--quick", "--dry-run", "--json", str(tmp_path / "r.json")])
     assert "gpucheck_version" not in capsys.readouterr().out
     assert "gpucheck_version" in (tmp_path / "r.json").read_text()
+
+
+def test_the_run_id_is_that_of_what_is_uploaded_so_local_and_server_ids_agree():
+    """The server computes a run's ID from the body it receives. With the version left out of
+    the upload, lot.json's IDs stopped matching the result pages (0.4.0 and 0.4.1); the
+    server's end-to-end test caught it."""
+    from gpucheck.resultjson import run_id
+
+    result = {"schema_version": "1", "metrics": {"x": 1},
+              "timing": {"started_utc": "a", "ended_utc": "b", "settle_s": None, "gpucheck_version": "0.4.2"}}
+    assert run_id(result) == run_id(for_upload(result))
+    other = {**result, "timing": {**result["timing"], "gpucheck_version": "9.9.9"}}
+    assert run_id(other) == run_id(result)
+    assert run_id({**result, "metrics": {"x": 2}}) != run_id(result)  # everything else still counts
+
+
+def test_a_lot_made_by_0_4_0_whose_ids_covered_the_version_still_reads(tmp_path):
+    """Lots written by 0.4.0 and 0.4.1 hold IDs computed over the whole file."""
+    import hashlib
+
+    from gpucheck.resultjson import canonical_dumps
+
+    d = tmp_path / "lot"
+    main(["--fake", "healthy,healthy", "--quick", "--offline", "--lot-dir", str(d)])
+    s = json.loads((d / "lot.json").read_text())
+    for c in s["cards"]:
+        whole = canonical_dumps(json.loads((d / c["file"]).read_text()))
+        c["run_id"] = hashlib.sha256(whole.encode()).hexdigest()[:16]
+    (d / "lot.json").write_text(json.dumps(s))
+    summary, results = read_lot(d)
+    assert len(results) == 2
+    # and a card file changed after the run is still refused
+    p = d / "gpu0.json"
+    data = json.loads(p.read_text()); data["metrics"]["sustained_tflops"] = 1.0
+    p.write_text(json.dumps(data))
+    import pytest
+    with pytest.raises(ValueError, match="was changed after the run"):
+        read_lot(d)

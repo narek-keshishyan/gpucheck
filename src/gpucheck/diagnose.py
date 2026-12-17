@@ -71,8 +71,23 @@ def _memory_errors(m: Metrics, inv: GpuInventory, checks: dict | None = None) ->
         rose = coverage.count((checks or {}).get(name, {}).get("ecc_delta"))
         if rose:
             parts.append(f"ECC error count rose by {rose} during the {_CHECK_WORDS[name]}")
-    if inv.remapped_rows is not None and inv.remapped_rows > 0:
-        parts.append(f"{inv.remapped_rows} memory row(s) were remapped")
+    remapped = inv.remapped_rows is not None and inv.remapped_rows > 0
+    lost = inv.remapped_rows_uncorrectable  # None when the driver's split is not known
+    if remapped:
+        after = f", {lost} of them after uncorrectable errors" if lost else ""
+        parts.append(f"{inv.remapped_rows} memory row(s) were remapped{after}")
+    # Rows remapped after correctable errors, with nothing else pointing at the memory, are the
+    # card's own repair with a spare row: worth knowing, not a fault. Anything less certain
+    # (the split unknown, a failed remap, an uncorrected error, errors during this run) is bad.
+    if remapped and len(parts) == 1 and lost == 0 and inv.row_remap_failure is False \
+            and not inv.ecc_aggregate_uncorrected:
+        return Finding(
+            "MEMORY_ERRORS",
+            "warn",
+            "high",
+            f"{inv.remapped_rows} memory row(s) were remapped after correctable errors. The card repaired them "
+            "with spare rows; it has recorded no uncorrected memory error and no failed remapping.",
+        )
     if inv.row_remap_failure:
         parts.append("memory row remapping has failed")
     if inv.ecc_aggregate_uncorrected is not None and inv.ecc_aggregate_uncorrected > 0:

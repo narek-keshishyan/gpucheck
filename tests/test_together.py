@@ -381,3 +381,45 @@ def test_a_real_ctrl_c_keeps_every_card_even_when_it_lands_while_waiting_for_the
     assert rc == 130
     assert [(c["outcome"], c["reason"]) for c in summary["cards"]] == [("aborted", "interrupted")] * 2
     assert sorted(results) == [0, 1] and all(r["samples"]["load"] for r in results.values())
+
+
+class _Died(BaseException):
+    """Stands in for the process dying (a signal, a crash)."""
+
+
+def test_a_run_killed_during_the_copies_keeps_what_every_card_measured(tmp_path, monkeypatch):
+    """An all-at-once lot used to write its card files only at the very end, so a kill during
+    the copies between cards lost ten minutes of measurements on every card (seen on a real
+    8-GPU server)."""
+    from gpucheck.lot import read_lot
+
+    def die(a, b):
+        raise _Died
+
+    monkeypatch.setattr(cli, "fake_transfer", die)
+    d = tmp_path / "lot"
+    with pytest.raises(_Died):
+        main(["--fake", "nvlink,nvlink,nvlink", "--offline", "--quick", "--together", "--links", "--lot-dir", str(d)])
+    summary, results = read_lot(d)  # the files on disk agree with lot.json
+    assert summary["finished"] is False and summary["together"] is True
+    assert [c["outcome"] for c in summary["cards"]] == ["tested", "tested", "tested"]
+    assert len(results) == 3 and sorted(p.name for p in d.iterdir()) == ["gpu0.json", "gpu1.json", "gpu2.json", "lot.json"]
+    for r in results:
+        assert r["checks"]["together"] == {"cards": 3} and "transfer" not in r["checks"]["nvlink"]
+        assert len(r["samples"]["load"]) == 150
+
+
+def test_the_files_written_before_the_copies_are_replaced_by_the_final_ones(tmp_path):
+    from gpucheck.lot import read_lot
+
+    together(tmp_path, "nvlink,nvlink", "--links")
+    summary, results = read_lot(tmp_path / "lot")
+    assert summary["finished"] is True and all("transfer" in r["checks"]["nvlink"] for r in results)
+
+
+def test_without_copies_nothing_is_written_early(tmp_path, monkeypatch):
+    writes = []
+    real = cli.write_card
+    monkeypatch.setattr(cli, "write_card", lambda d, c: (writes.append(c.position), real(d, c))[1])
+    together(tmp_path, "healthy,healthy")
+    assert writes == [0, 1]

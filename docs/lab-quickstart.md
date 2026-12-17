@@ -81,7 +81,7 @@ Expect each loaded card at its power limit (400 W for an A100 SXM4, 700 W for an
 ## Stopping it
 
 - **Ctrl-C** (or `kill -INT <pid>`). In the first run the cards already finished are kept and the rest are recorded as interrupted. In the second run every card stops at its next sample and what was measured is kept as a run that was stopped early. Exit code 130. A second Ctrl-C quits at once.
-- If the session drops or the process is killed, the first run keeps every card that had finished: results are written card by card. The second run writes its card files only when all cards have finished, so a killed second run leaves no results; start it again in a new directory.
+- If the session drops or the process is killed, the first run keeps every card that had finished: results are written card by card. The second run writes its card files when all cards have finished their loads, before the copies between cards begin: killed during the load it leaves no results, killed during the copies it keeps every card's measurements without the copy results. Either way, start it again in a new directory.
 - GPU memory is released when the process ends. `nvidia-smi` should show no gpucheck process afterwards.
 
 A lot directory is used once. To repeat a run, give a new `--lot-dir`.
@@ -119,7 +119,7 @@ Cards are matched by their identifier, so the buyer's run appears as a third run
 
 ## Reading the result
 
-- **Findings** are listed per card in plain words, each with a severity. `MEMORY_ERRORS`, for example, is reported when a card has remapped memory rows or has logged uncorrected memory errors: check it against `nvidia-smi -q -d ECC,ROW_REMAPPER`.
+- **Findings** are listed per card in plain words, each with a severity. `MEMORY_ERRORS`, for example, is reported when a card has remapped memory rows or has logged uncorrected memory errors: check it against `nvidia-smi -q -d ECC,ROW_REMAPPER`. Rows remapped after correctable errors only are a warning (the card repaired itself with spare rows); anything else is reported as bad.
 - **"Not tested"** with a reason (busy, could not be read, interrupted) is not a result for that card.
 - **The speeds are measurements.** gpucheck applies no threshold to them and reports no finding for a slow link. On 17 December 2026 every pair of two A100 SXM4 servers measured between 249 and 260 GiB/s, and every pair of an H200 server between 366 and 369 GiB/s, idle and under load alike. Those are three healthy servers, so they say nothing yet about what a faulty link looks like. Compare the pairs of one server with each other: one pair or one card well below the rest is worth a look with your own tools.
 - A copy that comes back changed is a finding (`LINK_TRANSFER_MISMATCH`) on both cards of the pair.
