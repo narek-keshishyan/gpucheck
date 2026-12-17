@@ -229,3 +229,58 @@ Two more things the run changed:
 
 - **The answer check left the card nearly idle** (68 W) and compared only about 7 products a second: its bookkeeping ran as small CPU tensor operations, which took 10 to 25 ms each because PyTorch started a thread for each of the host's 128 cores in a container given 32. With the bookkeeping in plain Python it compared about 160 products a second on the same card (140 to 185 W). It is still not a full load.
 - **Figures for the thresholds:** a working A100 lost 0.02% of its throughput over an hour, against the 5% at which `THROUGHPUT_FELL` is reported. One hour on two cards is not a calibration.
+
+## Full 8-GPU server: export and transfer speed
+
+First run on real hardware on 2026-12-17, for the export (`--export`) and the NVLink transfer speed of 0.4.0. Three rented Vast.ai machines, each a container with all eight cards of one NVLink server. Run it again after a change to the lot code, the transfer step or the export, and before describing any of these as working, because they have still never run on real hardware: an 8-GPU server of H100 cards, a standard-length run on H200, a slow or faulty NVLink link, a card that fails the copy, and more than eight cards.
+
+### Steps
+
+Install the working tree as in section 2 (copy it over; `pip install -e .`) and use `--offline` throughout. Before anything else: `nvidia-smi` must list 8 idle cards, `nvidia-smi nvlink -s` must show the links up, and `nvidia-smi topo -p2p n` should show `OK` for every pair.
+
+1. `python -m gpucheck.deepchecks --device cpu` and `--device cuda:0 --seconds 20`, as in "Extra checks" step 1.
+2. `gpucheck --gpus all --quick --thorough --offline --lot-dir ./x-seq`. Every card tested, each with its own checks, no `transfer`. Record the time for the whole lot and each card's `timing.settle_s`.
+3. Save `nvidia-smi nvlink -gt d` and `nvidia-smi nvlink -e`, run `gpucheck --gpus all --quick --together --links --offline --lot-dir ./x-tog`, and save both again. Check:
+   - "Copying test data between 8 linked cards (28 pairs)" and then "Timing copies again while 8 cards run a load";
+   - every `checks.nvlink.transfer` has `peers` 7 and `mismatched_words` 0, and a `speed` and a `speed_under_load` block with seven pairs each;
+   - `transfer.nvlink_kib` times 1024 equals `speed.sent_bytes` to within a few KiB, and the same for `speed_under_load`. The sum of the two `nvlink_kib` values must equal the rise of that card's `Data Tx` over all its links in `nvidia-smi nvlink -gt d`;
+   - `speed_under_load.load_tflops` is a little below the card's `sustained_tflops`: the load was running while the copies were timed;
+   - the speeds of the two passes agree. **If the pass under load is several times slower, suspect the timing before the hardware** (see the first bug below);
+   - `nvidia-smi` shows no memory in use on any card afterwards.
+4. Interruptions, on all eight cards. Send the signal to the Python process with `kill -INT <pid>` (a background job started by a script ignores SIGINT unless the default handler is restored, so start gpucheck from an interactive shell or restore it):
+   - Ctrl-C during the second card of a one-after-another lot: exit code 130, `gpu0.json` kept, the rest "interrupted", `"finished": true`;
+   - `kill -9` at the same point: `gpu0.json` kept, the rest "not reached", `"finished": false`;
+   - Ctrl-C under load in a `--together` run: all eight kept as stopped early, exit code 130;
+   - Ctrl-C during the idle baseline of a `--together` run: all eight "not tested (interrupted)", no card file;
+   - Ctrl-C after "Timing copies again": the line "Interrupted: the speed under load is not reported; everything measured before it is kept", every card tested with its copy and its `speed`, no `speed_under_load`, exit code 130;
+   - `kill -9` after "Timing copies again": only `lot.json`, with `"finished": false` (an all-at-once lot writes its card files at the end);
+   - a busy card (`python -c "import torch, time; x = torch.ones(1, device='cuda:3'); time.sleep(3600)"`): that card "GPU busy", the other seven run, 21 pairs are copied and timed.
+   After each, `nvidia-smi` must show no gpucheck process and no memory in use.
+5. `gpucheck --export ./x-seq ./x-tog --out report.html` on the server, and again on a machine without a GPU after copying the two directories there. Print the HTML to PDF (`chrome --headless=new --no-pdf-header-footer --print-to-pdf=report.pdf file:///.../report.html`) and read every page: each card has its two runs side by side, the speed tables are whole, and no path from the machine that made it appears anywhere (`grep -c "$HOME" report.html` prints 0). Run the export on every directory step 4 left behind as well.
+6. `gpucheck --gpus 0,1 --quick --offline --include-serial --lot-dir ./x-serial`: the serials in `lot.json` match `nvidia-smi -q`, and the lots from steps 2 and 3 contain none.
+7. For a report to show: the two commands from `docs/lab-quickstart.md` at the standard length, without `--include-serial`.
+
+### Results of the first run (2026-12-17)
+
+Machine 1: Vast.ai container with all 8 cards of an A100 SXM4 40GB server, 400 W power limit, ECC on, 12 NVLink links per card, driver 595.71.05, VBIOS 92.00.45.00.03, CUDA 13.2, PyTorch 2.14.1, Python 3.12.16, kernel 5.15. Steps 1 to 6. Machine 2: all 8 cards of an A100 SXM4 80GB server (Supermicro X12DGO-6), 400 W power limit, driver 620.70.06, VBIOS 92.00.9E.00.01, CUDA 13.2, PyTorch 2.14.1, kernel 6.8. Steps 1 and 7. Machine 3: all 8 cards of an H200 server (Dell 0HVHKX board), 700 W power limit, 18 NVLink links per card, driver 595.91.07, VBIOS 96.00.DA.00.11, CUDA 13.2, PyTorch 2.14.1, kernel 6.8. Steps 1, 2, 3 and 5 only. Result files and notes: `gpucheck-results/2026-12-17-a100-sxm4-8gpu-vast/`.
+
+| Step | What was seen |
+| --- | --- |
+| 1 | Both self-tests passed on both machines. On a 40GB card the memory test reached 35.1 GiB of 39.5 GiB (88.8%) in 1.4 s. |
+| 2 | Eight cards one after another, `--quick --thorough`: 30 min 34 s. 264.5 to 271.5 TFLOPS, every check `ran` on every card, 2818 to 2865 known-answer products each in 20 s with none wrong, `settle_s` 30 on every card after the first. One finding, and a true one: GPU 3 has one remapped memory row, reported as `MEMORY_ERRORS` and shown by `nvidia-smi -q -d ECC,ROW_REMAPPER`. The connection to the machine dropped for about two minutes during the lot (its public address changed); the lot, started with `nohup`, carried on. |
+| 3 | All 28 pairs found, copied and unchanged. Each card's NVLink data counter rose by exactly the bytes it sent in each pass, and the sum equalled the `Data Tx` rise in `nvidia-smi nvlink -gt d` to the KiB on all eight cards (about 1.8 TiB per card). `nvidia-smi nvlink -e` was unchanged. Speed after the load: 249.4 to 260.3 GiB/s over the 56 directions, median 259.9. With all eight cards loaded: 259.5 to 260.3, median 260.1, while each card's load achieved 226 to 233 TFLOPS (264 to 273 alone). Loaded together, each card's throughput was within 0.9% of the same card alone. The whole run took 4 min 16 s, of which the copies and both speed passes were about 75 s. No memory in use afterwards. |
+| 4 | Every case behaved as listed in step 4, after the second bug below was fixed. The busy card was seen inside the container. |
+| 5 | The export ran on the server and on a Mac with no GPU, from the same files, and the PDF from headless Chrome was read page by page. Two faults found and fixed (the third and fourth below). It also ran on all eight directories from step 4. |
+| 6 | Two cards with `--include-serial`: 13-character serials in `lot.json` and the results, matching `nvidia-smi -q`; none in the other lots. |
+| 7 | On machine 2, at the standard length and without `--include-serial`. Each alone with `--thorough`: 1 h 42 min for eight cards, 263.7 to 270.2 TFLOPS (0.845 to 0.866 of the datasheet), no finding, 10177 to 10377 known-answer products each in 60 s with none wrong, memory test 70.9 GiB (89%) in 2.3 s, `settle_s` 30 for five cards and 89 to 93 for two. All together with `--links`: 12 min 17 s, each card within 1.2% of its throughput alone, 28 pairs unchanged, counters equal to `nvidia-smi nvlink -gt d` to the KiB, 255.8 to 260.4 GiB/s after the load (median 260.2) and 259.3 to 260.4 with all eight loaded (median 260.2). The report made from the two directories is the sample in the results folder. |
+| H200 | On machine 3, steps 1, 2, 3 and 5 at the quick length. Self-tests passed; the memory test reached 125.2 GiB of 139.8 GiB in 2.0 s. Each alone, `--quick --thorough`: 32 min 22 s, 687.6 to 694.4 TFLOPS, no finding, about 5200 known-answer products each with none wrong, 18 links per card all active, counters zero. "Throughput vs. datasheet" is blank and the model is reported as it is, because the H200 is not in `specs.py`. All together with `--links`: 4 min 16 s, 28 pairs unchanged, counters equal to `nvidia-smi nvlink -gt d` to the KiB, 368.1 to 368.5 GiB/s after the load and 365.6 to 368.5 with all eight loaded (their loads at 562 to 571 TFLOPS meanwhile). The export ran on the server and on the Mac. No bug found on this machine. |
+
+Bugs found, all fixed and each with a test that fails without the fix:
+
+1. **The speed under load was wrong by a factor of ten.** The first version waited for the whole card (`torch.cuda.synchronize(device)`) before starting and stopping the clock. With a load running on the card, that also waits for the load's kernels, and the copies queue behind them on the same stream: 19 to 45 GiB/s was reported where the copies really ran at 260. The copies now run on a CUDA stream of their own on each card, and only those streams are waited for. Simulated cards could not have shown this.
+2. **4 GiB was too short a measurement**: 16 ms at 260 GiB/s. A second batch is now sized from the first to last about half a second (about 130 GiB each way on these cards); values then agreed to within 0.3% between passes, apart from a group of directions at 249 to 253 GiB/s after the load that read 260 under load.
+3. **Ctrl-C during the second speed pass discarded the compared copies and the first speed pass**, which had both finished. They are now kept.
+4. **The exported report printed the full path of each input**, with the user name of whoever made it. It now shows only the last part of each path.
+5. The report said a card's identifier "could not be read" for cards an interrupted run never reached; it now says "not recorded".
+
+What was not done: an 8-GPU server of H100 cards; a standard-length run or the interruption cases on H200; a link that is slow or faulty (the speed figures here are all from healthy links, so nothing is known about what a bad one looks like in them); a card that fails the copy; a burn-in on eight cards; an upload of any of these results (everything ran with `--offline`); printing the report from a browser other than Chrome. The standard run's wait between cards and the memory test's time on an 80GB card are in the table; the 40GB figures are the first for that card.
