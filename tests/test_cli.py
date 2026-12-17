@@ -153,11 +153,14 @@ def test_result_records_start_and_end_times(monkeypatch, tmp_path):
         calls.append(1)
         return datetime(2026, 11, 10, 12, 0 if len(calls) == 1 else 11, 0, tzinfo=timezone.utc)
 
+    from importlib.metadata import version
+
     monkeypatch.setattr(cli, "_now", now)
     out = tmp_path / "r.json"
     main(["--fake", "healthy", "--offline", "--quick", "--json", str(out)])
     assert json.loads(out.read_text())["timing"] == {
-        "started_utc": "2026-11-10T12:00:00Z", "ended_utc": "2026-11-10T12:11:00Z", "settle_s": None}
+        "started_utc": "2026-11-10T12:00:00Z", "ended_utc": "2026-11-10T12:11:00Z", "settle_s": None,
+        "gpucheck_version": version("gpucheck-cli")}
 
 
 def _real_path(monkeypatch, count):

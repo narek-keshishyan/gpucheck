@@ -18,8 +18,10 @@ from pathlib import Path
 from .adapter import AdapterUnavailable, NvmlAdapter, gpu_count
 from .checks import BURN_IN_MIN_LOAD_S, RAN, CheckPlan, add_transfer, burn_in_report
 from .coverage import narrowed, not_covered_many
+from . import version as tool_version
 from .diagnose import diagnose
 from .deepchecks import ANSWER_QUICK_S, ANSWER_S, TorchAnswerCheck, TorchMemtest, TorchTransfer
+from .export import ExportError, write_report
 from .fakes import fake_answer, fake_memtest, fake_transfer, make_fakes
 from .lot import (
     MAX_LABEL_LEN,
@@ -61,6 +63,8 @@ from .upload import (
 )
 
 DEFAULT_SERVER = "https://gpucheck-api.fly.dev"
+DEFAULT_JSON = "./gpucheck-result.json"
+DEFAULT_REPORT = "./gpucheck-report.html"
 # The gpucheck project's own server, under both of its names. It takes a lot only with an account key.
 OFFICIAL_HOSTS = frozenset({"gpucheck-api.fly.dev", "api.gpucheck.dev"})
 SUPPORT_EMAIL = "support@gpucheck.dev"
@@ -92,7 +96,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--certify", action="store_true", help="request a one-time server challenge so the result can earn a certificate (requires a server; excludes --offline/--dry-run/--quick)")
     p.add_argument("--yes-upload", action="store_true", help="upload without prompting")
     p.add_argument("--dry-run", action="store_true", help="show what would be uploaded")
-    p.add_argument("--json", metavar="PATH", default="./gpucheck-result.json", help="where to write result.json")
+    p.add_argument("--json", metavar="PATH", default=None, help=f"where to write result.json (default: {DEFAULT_JSON})")
     p.add_argument("--server", metavar="URL", default=None, help="upload server URL")
     p.add_argument("--api-key", metavar="KEY", default=None, help="send this API key with the upload (the gpucheck server needs one to upload a lot, not a single card); prefer the GPUCHECK_API_KEY environment variable, because command-line arguments are visible to other users of the machine. The key is never saved or printed")
     p.add_argument("--gpus", metavar="SPEC", default=None, help='which GPUs to test: "all" or indices such as "0,2" (default: 0)')
@@ -100,6 +104,8 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--label", metavar="TEXT", default=None, help=f"a name for a lot, such as a rack or chassis (at most {MAX_LABEL_LEN} characters); makes the run a lot even with one card")
     p.add_argument("--lot-dir", metavar="DIR", default=None, help="where a lot writes its files (default: ./gpucheck-lot-<id>); makes the run a lot even with one card")
     p.add_argument("--upload-saved", metavar="PATH", default=None, help="upload a saved result file or lot directory without testing any GPU")
+    p.add_argument("--export", metavar="PATH", nargs="+", default=None, help="make a report from saved result files and lot directories: one HTML file to hand to a buyer or print to PDF. Tests no GPU and contacts no server. The same card in several inputs is shown side by side")
+    p.add_argument("--out", metavar="FILE", default=None, help=f"where --export writes the report (default: {DEFAULT_REPORT})")
     x = p.add_argument_group(
         "extra checks",
         "Off by default: a plain run is unchanged by them. Each one adds to the result what it checked.",
@@ -141,6 +147,25 @@ def _parse(argv):
         ):
             if used:
                 p.error(f"--upload-saved cannot be combined with {flag}")
+    if args.export is not None:
+        for flag, used in (
+            ("--offline", args.offline), ("--dry-run", args.dry_run), ("--certify", args.certify),
+            ("--fake", args.fake), ("--gpus", args.gpus is not None), ("--quick", args.quick),
+            ("--long", args.long), ("--label", args.label is not None),
+            ("--lot-dir", args.lot_dir is not None), ("--include-serial", args.include_serial),
+            ("--driver-errors", args.driver_errors), ("--memtest", args.memtest),
+            ("--answer-check", args.answer_check), ("--burn-in", args.burn_in is not None),
+            ("--together", args.together), ("--links", args.links), ("--thorough", args.thorough),
+            ("--yes-upload", args.yes_upload), ("--upload-saved", args.upload_saved is not None),
+            ("--server", args.server is not None), ("--api-key", args.api_key is not None),
+            ("--json", args.json is not None),
+        ):
+            if used:
+                p.error(f"--export cannot be combined with {flag}")
+    elif args.out is not None:
+        p.error("--out is only used with --export")
+    if args.json is None:
+        args.json = DEFAULT_JSON
     if args.label is not None and len(args.label) > MAX_LABEL_LEN:
         p.error(f"--label must be at most {MAX_LABEL_LEN} characters")
     return args
@@ -429,7 +454,7 @@ def _run_card(
         raise _CardInterrupted(outcome(run.inventory, NOT_TESTED, INTERRUPTED))
     result = _result(
         run, spec,
-        timing={"started_utc": _iso(started), "ended_utc": _iso(ended), "settle_s": settle_s},
+        timing=_timing(started, ended, settle_s),
         lot=lot,
     )
     if run.aborted == RUN_INTERRUPTED:  # a burn-in stopped with Ctrl-C: kept, and the lot ends here
@@ -644,7 +669,7 @@ def _together_outcome(m: _Measured, lot: dict, loaded: int, transfer: dict | Non
         extra["nvlink"] = transfer
     result = _result(
         run, m.spec, lot=lot, extra=extra,
-        timing={"started_utc": _iso(m.started), "ended_utc": _iso(m.ended), "settle_s": None},
+        timing=_timing(m.started, m.ended, None),
     )
     if run.aborted:
         return outcome(ABORTED, run.aborted, result)
@@ -1064,8 +1089,29 @@ def _read_result(path: Path) -> dict:
     return result
 
 
+def _main_export(args) -> int:
+    """Make a report from saved results. No GPU, no server; 0 on success, 1 on any failure."""
+    out = args.out or DEFAULT_REPORT
+    try:
+        write_report(args.export, out)
+    except ExportError as e:
+        print(f"gpucheck: {e}", file=sys.stderr)
+        return EXIT_REFUSED
+    print(f"Report written to {out}")
+    print("Open it in a browser; to make a PDF, print it from there. Nothing was uploaded.")
+    return EXIT_OK
+
+
+def _timing(started: datetime, ended: datetime, settle_s) -> dict:
+    """A result's "timing" block: when the run started and ended, and the gpucheck version that made it."""
+    return {"started_utc": _iso(started), "ended_utc": _iso(ended), "settle_s": settle_s,
+            "gpucheck_version": tool_version()}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
+    if args.export is not None:  # before anything that reads a key, a GPU or a server
+        return _main_export(args)
     api_key = next((k for k in (c.strip() for c in (args.api_key, os.environ.get("GPUCHECK_API_KEY")) if c) if k), None)
     args.api_key = None  # held only as an argument from here on
     if api_key and any(ch.isspace() or not ch.isprintable() for ch in api_key):
@@ -1178,7 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
             }
     result = _result(
         run, spec, challenge=challenge, challenge_workload=challenge_workload,
-        timing={"started_utc": _iso(started), "ended_utc": _iso(ended), "settle_s": None},
+        timing=_timing(started, ended, None),
     )
     Path(args.json).write_text(canonical_dumps(result))  # before any upload consideration
     print(render_report(result))
