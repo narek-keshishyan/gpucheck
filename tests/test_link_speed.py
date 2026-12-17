@@ -472,18 +472,36 @@ def test_a_card_that_gets_too_hot_under_the_second_load_stops_it_and_keeps_the_f
     assert len([e for e in _CountingLoad.events if e[0] == "stop"]) == 3
 
 
-def test_ctrl_c_during_the_second_load_stops_every_load(tmp_path, monkeypatch):
+def test_ctrl_c_during_the_second_load_stops_every_load_and_keeps_what_was_measured_before(tmp_path, monkeypatch, capsys):
+    """On the real 8-GPU server a Ctrl-C during the second pass threw away the compared copies
+    and the first speed measurement, which had both finished."""
     _real_loads(monkeypatch)
+    real = cli.fake_transfer_speed
 
     def interrupt(a, b, repeats, loaded=False):
         if loaded:
             raise KeyboardInterrupt
-        return {"bytes": 1, "out_gib_s": 1.0, "in_gib_s": 1.0, "sent_src": 1, "sent_dst": 1}
+        return real(a, b, repeats, loaded)
 
     monkeypatch.setattr(cli, "fake_transfer_speed", interrupt)
     rc, summary, cards = together(tmp_path, "nvlink,nvlink")
     assert rc == 130
     assert len([e for e in _CountingLoad.events if e[0] == "stop"]) == 2
+    t = cards[0]["checks"]["nvlink"]["transfer"]
+    assert t["peers"] == 1 and t["mismatched_words"] == 0 and t["speed"]["pairs"] and "speed_under_load" not in t
+    assert "link_speed" in summary and "link_speed_under_load" not in summary
+    assert [c["outcome"] for c in summary["cards"]] == ["tested", "tested"]
+    assert "Interrupted: the speed under load is not reported; everything measured before it is kept." in capsys.readouterr().out
+
+
+def test_ctrl_c_during_the_first_copies_keeps_the_cards_without_any_copy_result(tmp_path, monkeypatch):
+    def interrupt(a, b):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "fake_transfer", interrupt)
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink")
+    assert rc == 130 and [c["outcome"] for c in summary["cards"]] == ["tested", "tested"]
+    assert "transfer" not in cards[0]["checks"]["nvlink"]  # a pair that was not copied is not reported
 
 
 def test_the_export_shows_the_speed_under_load_as_its_own_table(tmp_path):

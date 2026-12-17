@@ -671,14 +671,16 @@ class _UnderLoadSkipped(Exception):
 
 
 def _speed_under_load(adapters, measured: list, pairs: list, involved: list[int], gpu_indices: list[int],
-                      args, copier) -> dict[int, dict]:
+                      args, copier) -> tuple[dict[int, dict], bool]:
     """Time the copies between every pair again while every linked card runs the load.
 
     It runs after everything else has been measured, so it changes no other figure of the run.
     Every card's temperature is read before each pair; at the limit a run is stopped at, the
     loads are stopped and nothing is reported. Returns, by position, the card's
     "speed_under_load" entry, or {} with a warning when it could not be done in full: a figure
-    taken with only some cards loaded would not be what its name says."""
+    taken with only some cards loaded would not be what its name says. The second value is
+    True when Ctrl-C stopped it: the loads are stopped, nothing under load is reported, and
+    everything measured before this step stands."""
     limits = {}
     for pos in involved:
         spec = measured[pos].spec
@@ -738,7 +740,10 @@ def _speed_under_load(adapters, measured: list, pairs: list, involved: list[int]
                 h.ended.wait(max(0.0, deadline - time.monotonic()))
     except _UnderLoadSkipped as e:
         print(_one_line(f"warning: the speed under load was not measured: {e}"), file=sys.stderr)
-        return {}
+        return {}, False
+    except KeyboardInterrupt:  # the loads are already stopped (the finally above)
+        _say("Interrupted: the speed under load is not reported; everything measured before it is kept.")
+        return {}, True
     rates = {h.gpu_index: h.rates for h in held}
     out = {}
     for pos in involved:
@@ -755,14 +760,14 @@ def _speed_under_load(adapters, measured: list, pairs: list, involved: list[int]
         if ticks:  # what the card's load achieved meanwhile: the evidence that it was loaded
             entry["load_tflops"] = sum(ticks) / len(ticks)
         out[pos] = entry
-    return out
+    return out, False
 
 
-def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> dict[int, dict]:
+def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> tuple[dict[int, dict], bool]:
     """After an all-at-once run with --links: copy test data between every pair of cards that
     finished, have active NVLink links, and that NVML reports as NVLink peers, compare it, and
     time larger copies each way. Returns, by position, each such card's "nvlink" entry with the
-    copies and the speeds added.
+    copies and the speeds added, and whether Ctrl-C stopped the second speed measurement.
 
     The speeds are measurements only: nothing here judges them. Every pair is timed; when the
     step would run long, the later pairs move less data and a line says so.
@@ -781,7 +786,7 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
         except Exception:
             pass
     if not pairs:
-        return {}
+        return {}, False
     involved = sorted({pos for pair in pairs for pos in pair})
     _say(f"Copying test data between {len(involved)} linked cards ({len(pairs)} pair{'' if len(pairs) == 1 else 's'})...")
     before = {pos: _links_now(adapters[pos]) for pos in involved}
@@ -832,8 +837,9 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
     after = {pos: _links_now(adapters[pos]) for pos in involved}  # before any second measurement
     timed = [(i, j) for i, j in pairs if any(p["peer"] == gpu_indices[j] for p in speeds[i])]
     under: dict[int, dict] = {}
+    interrupted = False
     if timed and len(timed) == len(pairs):  # only when every pair could be timed the first time
-        under = _speed_under_load(adapters, measured, pairs, involved, gpu_indices, args, copier)
+        under, interrupted = _speed_under_load(adapters, measured, pairs, involved, gpu_indices, args, copier)
     merged = {}
     for pos in involved:
         if totals[pos]["peers"]:
@@ -844,7 +850,7 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
             if pos in under:
                 transfer["speed_under_load"] = under[pos]
             merged[pos] = add_transfer(measured[pos].run.checks["nvlink"], before[pos], after[pos], transfer)
-    return merged
+    return merged, interrupted
 
 
 def _together_outcome(m: _Measured, lot: dict, loaded: int, transfer: dict | None = None) -> CardOutcome:
@@ -936,8 +942,8 @@ def _run_together(adapters, args, gpu_indices: list[int], lot_ref: dict) -> tupl
     transfers: dict[int, dict] = {}
     if _plan(args).links and not interrupted:
         try:
-            transfers = _transfer_phase(adapters, measured, gpu_indices, args)
-        except KeyboardInterrupt:
+            transfers, interrupted = _transfer_phase(adapters, measured, gpu_indices, args)
+        except KeyboardInterrupt:  # during the first copies: a pair not copied is not reported
             interrupted = True
     cards = []
     for pos, m in enumerate(measured):
