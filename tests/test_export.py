@@ -407,3 +407,19 @@ def test_two_inputs_with_the_same_name_are_told_apart(tmp_path):
     two = make_lot(tmp_path / "b", "lot", "healthy,healthy", "--together")
     t = text_of(export(tmp_path, one, two)[1])
     assert "Lot directory lot (input 1)" in t and "Lot directory lot (input 2)" in t
+
+
+def test_table_headings_are_in_a_thead_so_a_printed_table_repeats_them_on_the_next_page(tmp_path):
+    html = export(tmp_path, make_single(tmp_path))[1]
+    assert html.count("<thead>") == html.count("</thead>") >= 2
+    assert "<thead><tr><th" in html
+
+
+def test_a_row_no_run_has_a_value_for_is_left_out_of_the_card_table(tmp_path):
+    p = make_single(tmp_path)
+    t = text_of(export(tmp_path, p)[1])
+    assert "Firmware (VBIOS)" not in t and "PCIe link" not in t  # the simulated card reports neither
+    data = json.loads(p.read_text())
+    data["inventory"]["vbios_version"] = "92.00.9E.00.01"
+    p.write_text(json.dumps(data))
+    assert "Firmware (VBIOS) 92.00.9E.00.01" in text_of(export(tmp_path, p)[1])

@@ -298,7 +298,7 @@ td.k,th.k{width:24%;background:#f7f7f7;font-weight:600}
 .small{font-size:12px;color:#333}
 table.files .k{width:11%}table.files th:nth-child(2){width:48%}table.files th:nth-child(3){width:10%}
 table.files td{font-size:12px}table.files .mono{font-size:9.5px}
-table.speed{break-inside:avoid;page-break-inside:avoid}
+thead{display:table-header-group}
 .finding{margin:4px 0 8px}.finding .code{font-weight:600}
 .diff{font-weight:600;margin:8px 0}
 section.card{margin-top:28px}
@@ -319,10 +319,10 @@ th,td.k{-webkit-print-color-adjust:exact;print-color-adjust:exact}
 def _table(header: list[str] | None, rows: list[list[str]], first_is_key: bool = True, cls: str = "") -> str:
     """Cells are already escaped."""
     out = [f'<table class="{cls}">' if cls else "<table>"]
-    if header:
-        out.append("<tr>" + "".join(
+    if header:  # in a thead, so that a table printed over two pages repeats its headings
+        out.append("<thead><tr>" + "".join(
             f'<th class="k">{h}</th>' if first_is_key and n == 0 else f"<th>{h}</th>" for n, h in enumerate(header)
-        ) + "</tr>")
+        ) + "</tr></thead>")
     for row in rows:
         out.append("<tr>" + "".join(
             f'<td class="k">{c}</td>' if first_is_key and n == 0 else f"<td>{c}</td>" for n, c in enumerate(row)
@@ -404,7 +404,7 @@ def _inventory_rows(runs: list[Run]) -> list[list[str]]:
         except Exception:
             return NA
 
-    return [
+    rows = [
         row("Driver", lambda inv, _r: _e(inv.get("driver"))),
         row("Firmware (VBIOS)", lambda inv, _r: _e(inv.get("vbios_version"))),
         row("PCIe link", pcie),
@@ -415,6 +415,8 @@ def _inventory_rows(runs: list[Run]) -> list[list[str]]:
         row("Remapped rows", lambda inv, _r: _e(inv.get("remapped_rows"))),
         row("Retired pages", lambda inv, _r: _e(inv.get("retired_pages"))),
     ]
+    # A value no run recorded (a card that does not report it) is left out, not listed as n/a.
+    return [r for r in rows if any(cell != NA for cell in r[1:])]
 
 
 def _measurement_rows(runs: list[Run]) -> list[list[str]]:
