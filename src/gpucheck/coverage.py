@@ -545,7 +545,7 @@ def check_lines(result: Any) -> list[tuple[str, str]]:
                 )
                 sp = speed_facts(result)
                 if sp:
-                    size = f" with {_gib(sp['payload'])} each way per card pair" if sp["payload"] else ""
+                    size = f" with at least {_gib(sp['payload'])} moved each way per card pair" if sp["payload"] else ""
                     peers = _plural(len(sp["pairs"]), "other card")
                     if sp["over_nvlink"]:
                         parts.append(f"NVLink transfer speed, measured after the load{size}: "
@@ -556,7 +556,7 @@ def check_lines(result: Any) -> list[tuple[str, str]]:
                                      "by the amount sent, so this is not reported as NVLink speed")
                 su = speed_facts(result, under_load=True)
                 if su:
-                    size = f", with {_gib(su['payload'])} each way per card pair" if su["payload"] else ""
+                    size = f", with at least {_gib(su['payload'])} moved each way per card pair" if su["payload"] else ""
                     when = f"measured again while {_plural(su['cards_loaded'], 'card')} ran a load{size}"
                     peers = _plural(len(su["pairs"]), "other card")
                     if su["over_nvlink"]:

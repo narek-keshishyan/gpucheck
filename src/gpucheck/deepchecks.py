@@ -7,6 +7,7 @@ CPU in tests; on a GPU it is "cuda:<index>".
 
 from __future__ import annotations
 
+import math
 import random
 import time
 
@@ -417,7 +418,9 @@ class TorchAnswerCheck:
 
 TRANSFER_BYTES = 256 * MIB
 SPEED_CHUNK_BYTES = GIB  # the buffer one timed copy moves
-SPEED_REPEATS = 4  # timed copies per direction: 4 GiB each way
+SPEED_REPEATS = 4  # copies in the first timed batch: 4 GiB each way
+SPEED_SECONDS = 0.5  # the second batch is sized to take about this long; its rate is the one reported
+SPEED_MAX_REPEATS = 512  # at most this many copies in a timed batch
 
 
 class TorchTransfer:
@@ -425,68 +428,93 @@ class TorchTransfer:
 
     PyTorch and the driver choose the path the copy takes; this class does not know whether
     it was NVLink. The caller reads the cards' NVLink data counters around the copies for that.
-    A short copy says nothing about how fast the link is or how it behaves under long traffic."""
+    A short copy says nothing about how the link behaves under long traffic."""
 
     def __init__(self, nbytes: int = TRANSFER_BYTES, seed: int = 0x6770636B, *,
                  speed_chunk_bytes: int = SPEED_CHUNK_BYTES, speed_repeats: int = SPEED_REPEATS,
-                 clock=time.perf_counter) -> None:
+                 speed_seconds: float = SPEED_SECONDS, clock=time.perf_counter) -> None:
         self._words = max(1, nbytes // WORD)
         self._seed = seed
         self._speed_words = max(1, speed_chunk_bytes // WORD)
         self._speed_repeats = max(1, speed_repeats)
+        self._speed_seconds = speed_seconds
         self._clock = clock
 
     @property
     def speed_chunk_bytes(self) -> int:
         return self._speed_words * WORD
 
-    def speed(self, src: int, dst: int, repeats: int | None = None) -> dict:
+    def speed(self, src: int, dst: int, repeats: int | None = None, seconds: float | None = None) -> dict:
         """Time copies of one buffer from card `src` to card `dst` and then back.
 
-        Each direction is `repeats` copies of the buffer into memory that is already allocated
-        on the other card, with both cards synchronised before the clock starts and before it
-        stops, so the time covers the copies and nothing else. One copy is made first and not
-        timed: the first copy between two cards also sets up the path between them.
+        Each direction is first timed over `repeats` copies of the buffer into memory that is
+        already allocated on the other card. From that rate a second batch is sized to take
+        about `seconds`, and its rate is the one reported: a few milliseconds are too short a
+        time to trust. A direction whose first batch already took that long is not timed again.
+        One copy is made before any timing: the first copy between two cards also sets up the
+        path between them.
 
-        Returns the bytes timed each way, GiB/s there ("out_gib_s") and back ("in_gib_s"), and
-        the bytes each card sent in all (the caller compares that with the NVLink data counters,
-        because this class does not know which path the copies took). A measurement only."""
+        The copies run on a CUDA stream of their own on each card, and only those streams are
+        waited for before the clock starts and before it stops. Waiting for the whole card
+        would also wait for whatever else runs on it: with a load running, that made the copy
+        look many times slower than it was.
+
+        Returns the bytes of the reported batch (the smaller of the two directions), GiB/s there
+        ("out_gib_s") and back ("in_gib_s"), and the bytes each card sent in all (the caller
+        compares that with the NVLink data counters, because this class does not know which
+        path the copies took). A measurement only."""
         t = _import_torch()
         repeats = self._speed_repeats if repeats is None else max(1, repeats)
+        seconds = self._speed_seconds if seconds is None else seconds
         a_dev, b_dev = f"cuda:{src}", f"cuda:{dst}"
         chunk = self._speed_words * WORD
         g = t.Generator(device=a_dev)
         g.manual_seed(self._seed + 64 * src + dst + 1)
         a = b = None
+        on_a, on_b = t.cuda.Stream(device=a_dev), t.cuda.Stream(device=b_dev)
 
         def both() -> None:
-            _sync(t, a_dev)
-            _sync(t, b_dev)
+            on_a.synchronize()
+            on_b.synchronize()
 
-        def timed(source, target) -> float | None:
+        def batch(source, target, n: int) -> float | None:
             both()
             t0 = self._clock()
-            for _ in range(repeats):
+            for _ in range(n):
                 target.copy_(source)
             both()
-            elapsed = self._clock() - t0
-            return repeats * chunk / GIB / elapsed if elapsed > 0 else None
+            return self._clock() - t0
+
+        def timed(source, target) -> tuple[float | None, int, int]:
+            """(GiB/s, copies in the reported batch, copies made in all) for one direction."""
+            n = repeats
+            elapsed = batch(source, target, n)
+            made = n
+            if elapsed is not None and 0 < elapsed < seconds:
+                longer = min(SPEED_MAX_REPEATS, math.ceil(n * seconds / elapsed))
+                if longer > n:
+                    n = longer
+                    elapsed = batch(source, target, n)
+                    made += n
+            rate = n * chunk / GIB / elapsed if elapsed is not None and elapsed > 0 else None
+            return rate, n, made
 
         try:
-            a = t.empty(self._speed_words, dtype=t.int64, device=a_dev).random_(generator=g)
-            b = t.empty(self._speed_words, dtype=t.int64, device=b_dev)
-            b.copy_(a)
-            both()
-            out = timed(a, b)
-            back = timed(b, a)
+            with t.cuda.stream(on_a), t.cuda.stream(on_b):
+                a = t.empty(self._speed_words, dtype=t.int64, device=a_dev).random_(generator=g)
+                b = t.empty(self._speed_words, dtype=t.int64, device=b_dev)
+                b.copy_(a)
+                both()
+                out, out_n, out_made = timed(a, b)
+                back, back_n, back_made = timed(b, a)
         finally:
             del a, b
             try:
                 t.cuda.empty_cache()
             except Exception as e:
                 warn_cleanup_failed(e)
-        return {"bytes": repeats * chunk, "out_gib_s": out, "in_gib_s": back,
-                "sent_src": (repeats + 1) * chunk, "sent_dst": repeats * chunk}
+        return {"bytes": min(out_n, back_n) * chunk, "out_gib_s": out, "in_gib_s": back,
+                "sent_src": (1 + out_made) * chunk, "sent_dst": back_made * chunk}
 
     def copy(self, src: int, dst: int) -> dict:
         t = _import_torch()

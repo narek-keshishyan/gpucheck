@@ -56,6 +56,8 @@ class Tensor:
         assert other.numel() == self.numel()
         self.data = list(other.data)
         copies.append((other.device, self.device))
+        if other.device in cuda.current and self.device in cuda.current:
+            cuda.copies_on_own_streams += 1
         return self
 
     def __int__(self) -> int:
@@ -178,6 +180,8 @@ class _Cuda:
     """Device memory for the fake "cuda:N" devices: allocations count against `free`."""
 
     def __init__(self) -> None:
+        self.current: dict = {}  # device -> the stream made current for it with `with cuda.stream(s)`
+        self.copies_on_own_streams = 0  # copies made while both cards had a stream of their own current
         self.free, self.total = 8 << 30, 8 << 30
         self.synchronized = 0
         self.emptied = 0
@@ -189,7 +193,13 @@ class _Cuda:
 
     def synchronize(self, device=None) -> None:
         self.synchronized += 1
-        copies.append(("sync", str(device)))
+        copies.append(("sync-device", str(device)))
+
+    def Stream(self, device=None):
+        return _Stream(str(device))
+
+    def stream(self, s):
+        return _OnStream(s)
 
     def empty_cache(self) -> None:
         self.emptied += 1
@@ -198,6 +208,28 @@ class _Cuda:
         if self.fail_alloc_after is not None and self._allocs >= self.fail_alloc_after:
             raise OutOfMemoryError("CUDA out of memory")
         self._allocs += 1
+
+
+class _Stream:
+    """A CUDA stream of one device: synchronize() waits for the work queued on this stream only."""
+
+    def __init__(self, device: str) -> None:
+        self.device = device
+
+    def synchronize(self) -> None:
+        copies.append(("sync", self.device))
+
+
+class _OnStream:
+    def __init__(self, s: _Stream) -> None:
+        self._s = s
+
+    def __enter__(self):
+        cuda.current[self._s.device] = self._s
+        return self._s
+
+    def __exit__(self, *exc) -> None:
+        cuda.current.pop(self._s.device, None)
 
 
 cuda = _Cuda()

@@ -20,7 +20,9 @@ from .checks import BURN_IN_MIN_LOAD_S, RAN, CheckPlan, add_transfer, burn_in_re
 from .coverage import _gib, narrowed, not_covered_many
 from . import version as tool_version
 from .diagnose import diagnose
-from .deepchecks import ANSWER_QUICK_S, ANSWER_S, SPEED_REPEATS, TorchAnswerCheck, TorchMemtest, TorchTransfer
+from .deepchecks import (
+    ANSWER_QUICK_S, ANSWER_S, SPEED_REPEATS, SPEED_SECONDS, TorchAnswerCheck, TorchMemtest, TorchTransfer,
+)
 from .export import ExportError, write_report
 from .fakes import fake_answer, fake_memtest, fake_transfer, fake_transfer_speed, make_fakes
 from .lot import (
@@ -713,7 +715,7 @@ def _speed_under_load(adapters, measured: list, pairs: list, involved: list[int]
                     if copier is None:
                         sp = fake_transfer_speed(adapters[i], adapters[j], UNDER_LOAD_REPEATS, True)
                     else:
-                        sp = copier.speed(gpu_indices[i], gpu_indices[j], UNDER_LOAD_REPEATS)
+                        sp = copier.speed(gpu_indices[i], gpu_indices[j], UNDER_LOAD_REPEATS, SPEED_SECONDS)
                 except Exception as e:
                     raise _UnderLoadSkipped(
                         f"the copy between GPU {gpu_indices[i]} and GPU {gpu_indices[j]} failed "
@@ -787,7 +789,7 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
     totals = {pos: {"peers": 0, "peers_with_mismatch": 0, "bytes": 0, "mismatched_words": 0} for pos in involved}
     speeds: dict[int, list[dict]] = {pos: [] for pos in involved}
     sent = {pos: 0 for pos in involved}  # every byte a card sent to another during this step
-    repeats, per_pair_s = SPEED_REPEATS, SPEED_STEP_BUDGET_S / len(pairs)
+    repeats, seconds, per_pair_s = SPEED_REPEATS, SPEED_SECONDS, SPEED_STEP_BUDGET_S / len(pairs)
     for n, (i, j) in enumerate(pairs):
         try:
             if copier is None:
@@ -809,7 +811,7 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
             if copier is None:
                 sp = fake_transfer_speed(adapters[i], adapters[j], repeats)
             else:
-                sp = copier.speed(gpu_indices[i], gpu_indices[j], repeats)
+                sp = copier.speed(gpu_indices[i], gpu_indices[j], repeats, seconds)
         except Exception as e:  # this pair then has no speed; its compared copy stands
             print(_one_line(f"warning: the speed measurement between GPU {gpu_indices[i]} and GPU {gpu_indices[j]} "
                             f"failed ({type(e).__name__}: {e})"), file=sys.stderr)
@@ -824,8 +826,8 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
         if took > per_pair_s and repeats > 1 and n + 1 < len(pairs):
             fewer = max(1, int(repeats * per_pair_s / took))
             if fewer < repeats:
-                chunk = sp["bytes"] // repeats
-                repeats = fewer
+                chunk = getattr(copier, "speed_chunk_bytes", None) or sp["bytes"] // repeats
+                repeats, seconds = fewer, 0.0  # one short batch each way from here on
                 _say(f"note: to keep this step short, the remaining pairs are timed with {_gib(repeats * chunk)} each way")
     after = {pos: _links_now(adapters[pos]) for pos in involved}  # before any second measurement
     timed = [(i, j) for i, j in pairs if any(p["peer"] == gpu_indices[j] for p in speeds[i])]

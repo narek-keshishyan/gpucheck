@@ -79,7 +79,7 @@ def nvlink_line(result):
 
 def test_the_report_line_gives_nvlink_speed_when_the_counters_showed_it():
     line = nvlink_line(result_with(SPEED, nvlink_kib=9 * GIB // 1024))
-    assert ("NVLink transfer speed, measured after the load with 4 GiB each way per card pair: "
+    assert ("NVLink transfer speed, measured after the load with at least 4 GiB moved each way per card pair: "
             "18.5 to 22 GiB/s (median 20.5) with 2 other cards") in line
     assert "the NVLink data counters rose during the copies" in line
 
@@ -87,7 +87,7 @@ def test_the_report_line_gives_nvlink_speed_when_the_counters_showed_it():
 def test_the_report_line_does_not_call_it_nvlink_speed_when_the_counters_did_not_show_it():
     line = nvlink_line(result_with(SPEED, nvlink_kib=1000))
     assert "NVLink transfer speed" not in line
-    assert ("copy speed between cards, measured after the load with 4 GiB each way per card pair: "
+    assert ("copy speed between cards, measured after the load with at least 4 GiB moved each way per card pair: "
             "18.5 to 22 GiB/s (median 20.5) with 2 other cards; the NVLink data counters did not rise by the "
             "amount sent, so this is not reported as NVLink speed") in line
 
@@ -133,8 +133,9 @@ def test_speed_times_each_direction_with_the_cards_synchronised_before_and_after
     from gpucheck.deepchecks import TorchTransfer
 
     clock = Clock(0.5)
-    out = TorchTransfer(speed_chunk_bytes=GIB // 1024, speed_repeats=4, clock=clock).speed(1, 3)
-    moved = 4 * (GIB // 1024)
+    chunk = GIB // 1024
+    out = TorchTransfer(speed_chunk_bytes=chunk, speed_repeats=4, speed_seconds=0, clock=clock).speed(1, 3)
+    moved = 4 * chunk
     assert out["bytes"] == moved
     assert out["out_gib_s"] == pytest.approx(moved / GIB / 0.5) and out["in_gib_s"] == pytest.approx(moved / GIB / 0.5)
     assert clock.readings == 4  # two per direction: nothing else is inside the timed part
@@ -146,8 +147,48 @@ def test_speed_times_each_direction_with_the_cards_synchronised_before_and_after
         *sync, *[(b, a)] * 4, *sync,        # and back
     ]
     # the first, untimed copy is counted as sent, so the counters can be compared with it
-    assert (out["sent_src"], out["sent_dst"]) == (moved + GIB // 1024, moved)
+    assert (out["sent_src"], out["sent_dst"]) == (moved + chunk, moved)
     assert torch.cuda.emptied == 1
+
+
+def test_speed_runs_on_streams_of_its_own_so_other_work_on_the_cards_is_not_timed(torch):
+    """Waiting for the whole card would also wait for a load running on it: on a real 8-GPU
+    server that made a copy under load look ten times slower than it was."""
+    from gpucheck.deepchecks import TorchTransfer
+
+    TorchTransfer(speed_chunk_bytes=800, speed_repeats=3, speed_seconds=0).speed(0, 1)
+    assert torch.cuda.copies_on_own_streams == 1 + 3 + 3  # every copy
+    assert ("sync-device", "cuda:0") not in torch.copies and ("sync-device", "cuda:1") not in torch.copies
+    assert torch.cuda.current == {}  # the streams are no longer current afterwards
+
+
+def test_speed_then_times_a_batch_sized_to_last_the_time_asked_for(torch):
+    from gpucheck.deepchecks import TorchTransfer
+
+    chunk = GIB // 1024
+    clock = Clock(0.5)  # every timed batch appears to take half a second
+    out = TorchTransfer(speed_chunk_bytes=chunk, speed_repeats=4, speed_seconds=2.0, clock=clock).speed(0, 1)
+    # 4 copies in 0.5 s is 8 a second, so 16 copies are timed for a 2 s batch, each way
+    assert [c for c in torch.copies if c[0] != "sync"] == [("cuda:0", "cuda:1")] * (1 + 4 + 16) + [("cuda:1", "cuda:0")] * (4 + 16)
+    assert out["bytes"] == 16 * chunk and out["out_gib_s"] == pytest.approx(16 * chunk / GIB / 0.5)
+    assert (out["sent_src"], out["sent_dst"]) == ((1 + 4 + 16) * chunk, (4 + 16) * chunk)
+    assert clock.readings == 8
+
+
+def test_the_timed_batch_is_capped(torch):
+    from gpucheck import deepchecks
+    from gpucheck.deepchecks import TorchTransfer
+
+    out = TorchTransfer(speed_chunk_bytes=80, speed_repeats=4, speed_seconds=1e9, clock=Clock(0.5)).speed(0, 1)
+    assert out["bytes"] == deepchecks.SPEED_MAX_REPEATS * 80
+
+
+def test_a_slow_pair_is_not_timed_a_second_time(torch):
+    from gpucheck.deepchecks import TorchTransfer
+
+    clock = Clock(5.0)  # the first batch already took longer than the time asked for
+    out = TorchTransfer(speed_chunk_bytes=800, speed_repeats=4, speed_seconds=0.5, clock=clock).speed(0, 1)
+    assert out["bytes"] == 4 * 800 and clock.readings == 4
 
 
 def test_speed_releases_its_memory_when_a_copy_fails(torch, monkeypatch):
@@ -173,6 +214,7 @@ def test_the_default_payload_moves_at_least_two_gib_each_way():
     from gpucheck import deepchecks
 
     assert deepchecks.SPEED_CHUNK_BYTES * deepchecks.SPEED_REPEATS >= 2 * GIB
+    assert 0 < deepchecks.SPEED_SECONDS <= 2
 
 
 # ---- from the command line -----------------------------------------------------------------
@@ -203,7 +245,7 @@ def test_every_pair_and_direction_gets_a_speed(tmp_path, capsys):
         assert t["nvlink_kib"] == speed["sent_bytes"] // 1024
         assert t["bytes"] == 2 * TRANSFER_BYTES and t["mismatched_words"] == 0  # the compared copy, as before
     out = capsys.readouterr().out
-    assert "NVLink transfer speed, measured after the load with 4 GiB each way per card pair: 20 GiB/s with 2 other cards" in out
+    assert "NVLink transfer speed, measured after the load with at least 4 GiB moved each way per card pair: 20 GiB/s with 2 other cards" in out
     assert "NVLink transfer speed across 3 card pairs (6 directions), measured after the load: 20 GiB/s" in out
     assert summary["link_speed"] == {"pairs": 3, "directions": 6, "min_gib_s": 20.0, "median_gib_s": 20.0,
                                      "max_gib_s": 20.0, "over_nvlink": True}
@@ -323,8 +365,8 @@ def test_under_load_figures_without_a_count_of_loaded_cards_are_not_shown_as_und
 
 def test_the_report_line_gives_the_speed_under_load_as_a_second_figure():
     line = nvlink_line(result_with(SPEED, nvlink_kib=9 * GIB // 1024, speed_under_load=UNDER))
-    assert "NVLink transfer speed, measured after the load with 4 GiB each way per card pair: 18.5 to 22 GiB/s (median 20.5) with 2 other cards" in line
-    assert ("NVLink transfer speed, measured again while 3 cards ran a load, with 2 GiB each way per card pair: "
+    assert "NVLink transfer speed, measured after the load with at least 4 GiB moved each way per card pair: 18.5 to 22 GiB/s (median 20.5) with 2 other cards" in line
+    assert ("NVLink transfer speed, measured again while 3 cards ran a load, with at least 2 GiB moved each way per card pair: "
             "14 to 17 GiB/s (median 15.5) with 2 other cards") in line
 
 
