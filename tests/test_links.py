@@ -154,6 +154,7 @@ def test_linked_cards_copy_test_data_between_every_pair(tmp_path, capsys):
     for r in cards.values():
         transfer = dict(r["checks"]["nvlink"]["transfer"])
         speed = transfer.pop("speed")  # the timed copies: tests/test_link_speed.py
+        transfer.pop("speed_under_load")
         assert transfer == {
             "peers": 2, "peers_with_mismatch": 0, "bytes": 2 * (256 << 20), "mismatched_words": 0,
             "nvlink_kib": speed["sent_bytes"] // 1024}  # the counter shows everything the card sent

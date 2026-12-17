@@ -207,8 +207,12 @@ MAX_GIB_S = 10000.0  # a transfer speed above this is not a reading
 NVLINK_SHARE = 0.9  # the data counters must have risen by this share of the bytes sent
 
 
-def speed_facts(result: Any) -> dict | None:
+def speed_facts(result: Any, under_load: bool = False) -> dict | None:
     """Transfer speeds between this card and its NVLink peers, where the copy measured them.
+
+    With under_load, the second measurement instead: the one taken while the linked cards ran a
+    load again. It has its own count of the cards that were loaded ("cards_loaded") and is
+    compared with the counter rise recorded around it, not around the first measurement.
 
     {"pairs": [{"peer": gpu index, "out": GiB/s or None, "in": GiB/s or None}], "min", "median",
     "max" (over this card's directions), "payload" (bytes moved each way per pair, or None) and
@@ -218,7 +222,11 @@ def speed_facts(result: Any) -> dict | None:
     if c.get("status") != RAN:
         return None
     t = c.get("transfer") if isinstance(c.get("transfer"), dict) else {}
-    s = t.get("speed") if isinstance(t.get("speed"), dict) else {}
+    key = "speed_under_load" if under_load else "speed"
+    s = t.get(key) if isinstance(t.get(key), dict) else {}
+    loaded = count(s.get("cards_loaded"), hi=64)
+    if under_load and (loaded is None or loaded < 2):
+        return None
     raw = s.get("pairs")
     pairs = []
 
@@ -238,23 +246,29 @@ def speed_facts(result: Any) -> dict | None:
     rates = sorted(v for p in pairs for v in (p["out"], p["in"]) if v is not None)
     mid = len(rates) // 2
     median = rates[mid] if len(rates) % 2 else (rates[mid - 1] + rates[mid]) / 2
-    sent, risen = count(s.get("sent_bytes")), count(t.get("nvlink_kib"))
+    sent, risen = count(s.get("sent_bytes")), count((s if under_load else t).get("nvlink_kib"))
     over = bool(sent and risen is not None and risen * 1024 >= NVLINK_SHARE * sent)
-    return {"pairs": pairs, "min": rates[0], "median": median, "max": rates[-1],
-            "payload": count(s.get("payload_bytes")) or None, "over_nvlink": over}
+    out = {"pairs": pairs, "min": rates[0], "median": median, "max": rates[-1],
+           "payload": count(s.get("payload_bytes")) or None, "over_nvlink": over}
+    if under_load:
+        out["cards_loaded"] = loaded
+    return out
 
 
-def lot_speed(results: list) -> dict | None:
+def lot_speed(results: list, under_load: bool = False) -> dict | None:
     """Transfer speed over every card pair of a lot, from its cards' results: the number of
     pairs and directions, and the lowest, median and highest GiB/s. Each direction is counted
-    once, from the card that sent. "over_nvlink" only if that holds for every card."""
+    once, from the card that sent. "over_nvlink" only if that holds for every card. With
+    under_load, the second measurement, with the number of cards that ran a load during it."""
     rates: list[float] = []
     ends = 0
     over = True
+    loaded = 0
     for r in results:
-        f = speed_facts(r)
+        f = speed_facts(r, under_load)
         if not f:
             continue
+        loaded = max(loaded, f.get("cards_loaded", 0))
         ends += len(f["pairs"])
         over = over and f["over_nvlink"]
         rates += [p["out"] for p in f["pairs"] if p["out"] is not None]
@@ -263,8 +277,11 @@ def lot_speed(results: list) -> dict | None:
     rates.sort()
     mid = len(rates) // 2
     median = rates[mid] if len(rates) % 2 else (rates[mid - 1] + rates[mid]) / 2
-    return {"pairs": ends // 2, "directions": len(rates), "min_gib_s": rates[0], "median_gib_s": median,
-            "max_gib_s": rates[-1], "over_nvlink": over}
+    out = {"pairs": ends // 2, "directions": len(rates), "min_gib_s": rates[0], "median_gib_s": median,
+           "max_gib_s": rates[-1], "over_nvlink": over}
+    if under_load:
+        out["cards_loaded"] = loaded
+    return out
 
 
 def lot_speed_line(s: Any) -> str | None:
@@ -276,7 +293,9 @@ def lot_speed_line(s: Any) -> str | None:
     if lo is None or mid is None or hi is None or not pairs or not directions or not 0 < lo <= mid <= hi <= MAX_GIB_S:
         return None
     span = speed_range({"min": lo, "median": mid, "max": hi})
-    where = f"across {_plural(pairs, 'card pair')} ({_plural(directions, 'direction')}), measured after the load"
+    loaded = count(s.get("cards_loaded"), hi=64)
+    when = f"measured again while {_plural(loaded, 'card')} ran a load" if loaded else "measured after the load"
+    where = f"across {_plural(pairs, 'card pair')} ({_plural(directions, 'direction')}), {when}"
     if s.get("over_nvlink") is True:
         return f"NVLink transfer speed {where}: {span}"
     return (f"Copy speed between cards {where}: {span}; the NVLink data counters did not rise by the "
@@ -379,10 +398,16 @@ def not_covered(result: Any) -> str:
         )
         sp = speed_facts(result)
         if sp and sp["over_nvlink"]:
-            extra.append(
-                "The transfer speed was measured after the load, not during it, and is not compared "
-                "with any expected value."
-            )
+            if speed_facts(result, under_load=True):
+                extra.append(
+                    "The transfer speed was measured after the load and again while the linked cards "
+                    "ran a load; it is not compared with any expected value."
+                )
+            else:
+                extra.append(
+                    "The transfer speed was measured after the load, not during it, and is not compared "
+                    "with any expected value."
+                )
     elif n:
         items.append("data transfer over links between GPUs")
         what = "state and error counters" if n["counters_read"] else "state"
@@ -529,6 +554,17 @@ def check_lines(result: Any) -> list[tuple[str, str]]:
                         parts.append(f"copy speed between cards, measured after the load{size}: "
                                      f"{speed_range(sp)} with {peers}; the NVLink data counters did not rise "
                                      "by the amount sent, so this is not reported as NVLink speed")
+                su = speed_facts(result, under_load=True)
+                if su:
+                    size = f", with {_gib(su['payload'])} each way per card pair" if su["payload"] else ""
+                    when = f"measured again while {_plural(su['cards_loaded'], 'card')} ran a load{size}"
+                    peers = _plural(len(su["pairs"]), "other card")
+                    if su["over_nvlink"]:
+                        parts.append(f"NVLink transfer speed, {when}: {speed_range(su)} with {peers}")
+                    else:
+                        parts.append(f"copy speed between cards, {when}: {speed_range(su)} with {peers}; "
+                                     "the NVLink data counters did not rise by the amount sent, so this is "
+                                     "not reported as NVLink speed")
             text = "; ".join(parts)
         out.append((CHECK_LABELS["nvlink"], text))
     return out

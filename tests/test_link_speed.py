@@ -295,3 +295,164 @@ def test_a_lot_made_before_speed_existed_still_exports_and_uploads_as_before(tmp
     assert body["results"][0]["checks"]["nvlink"]["transfer"]["speed"]["pairs"]  # additive: inside "checks" only
     assert set(body["results"][0]) == {"schema_version", "inventory", "preflight", "config", "metrics", "findings",
                                        "samples", "aborted", "timing", "lot", "checks"}
+
+
+# ---- the same measurement again while every linked card runs a load -------------------------
+
+
+UNDER = {"cards_loaded": 3, "payload_bytes": 2 * GIB, "sent_bytes": 5 * GIB, "nvlink_kib": 5 * GIB // 1024,
+         "pairs": [{"peer": 1, "out_gib_s": 15.0, "in_gib_s": 16.0}, {"peer": 2, "out_gib_s": 14.0, "in_gib_s": 17.0}]}
+
+
+def test_under_load_facts_are_read_from_their_own_block_with_their_own_counter_rise():
+    r = result_with(SPEED, nvlink_kib=9 * GIB // 1024, speed_under_load=UNDER)
+    f = speed_facts(r, under_load=True)
+    assert (f["min"], f["median"], f["max"]) == (14.0, 15.5, 17.0)
+    assert f["over_nvlink"] is True and f["payload"] == 2 * GIB and f["cards_loaded"] == 3
+    assert speed_facts(r)["max"] == 22.0  # the measurement after the load is untouched
+    low = result_with(SPEED, nvlink_kib=9 * GIB // 1024, speed_under_load={**UNDER, "nvlink_kib": 7})
+    assert speed_facts(low, under_load=True)["over_nvlink"] is False
+    assert speed_facts(result_with(SPEED, nvlink_kib=1), under_load=True) is None
+
+
+@pytest.mark.parametrize("cards", [None, 1, "x", 0])
+def test_under_load_figures_without_a_count_of_loaded_cards_are_not_shown_as_under_load(cards):
+    r = result_with(SPEED, nvlink_kib=9 * GIB // 1024, speed_under_load={**UNDER, "cards_loaded": cards})
+    assert speed_facts(r, under_load=True) is None
+
+
+def test_the_report_line_gives_the_speed_under_load_as_a_second_figure():
+    line = nvlink_line(result_with(SPEED, nvlink_kib=9 * GIB // 1024, speed_under_load=UNDER))
+    assert "NVLink transfer speed, measured after the load with 4 GiB each way per card pair: 18.5 to 22 GiB/s (median 20.5) with 2 other cards" in line
+    assert ("NVLink transfer speed, measured again while 3 cards ran a load, with 2 GiB each way per card pair: "
+            "14 to 17 GiB/s (median 15.5) with 2 other cards") in line
+
+
+def test_the_note_says_when_speed_was_also_measured_under_load():
+    note = not_covered(result_with(SPEED, nvlink_kib=9 * GIB // 1024, speed_under_load=UNDER))
+    assert ("The transfer speed was measured after the load and again while the linked cards ran a load; "
+            "it is not compared with any expected value.") in note
+
+
+def test_together_with_links_measures_speed_again_under_load(tmp_path, capsys):
+    from gpucheck.fakes import FAKE_LINK_LOADED_GIB_S
+
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink,nvlink")
+    assert rc == 0 and [c["findings"] for c in summary["cards"]] == [[], [], []]
+    for pos, r in cards.items():
+        t = r["checks"]["nvlink"]["transfer"]
+        u = t["speed_under_load"]
+        assert u["cards_loaded"] == 3 and [p["peer"] for p in u["pairs"]] == [i for i in range(3) if i != pos]
+        assert all(p["out_gib_s"] == FAKE_LINK_LOADED_GIB_S for p in u["pairs"])
+        assert u["nvlink_kib"] == u["sent_bytes"] // 1024
+        # the counters around the first measurement do not include the second
+        assert t["nvlink_kib"] == t["speed"]["sent_bytes"] // 1024
+    out = capsys.readouterr().out
+    assert "Timing copies again while 3 cards run a load..." in out
+    assert "NVLink transfer speed across 3 card pairs (6 directions), measured after the load: 20 GiB/s" in out
+    assert "NVLink transfer speed across 3 card pairs (6 directions), measured again while 3 cards ran a load: 18 GiB/s" in out
+    assert summary["link_speed_under_load"]["pairs"] == 3 and summary["link_speed_under_load"]["cards_loaded"] == 3
+
+
+class _CountingLoad:
+    """A load that records its starts and stops and how many ticks it ran."""
+
+    events: list = []
+
+    def __init__(self, index, fail=False):
+        self.index, self.fail, self.ticks = index, fail, 0
+
+    def start(self):
+        if self.fail:
+            raise RuntimeError("CUDA out of memory")
+        _CountingLoad.events.append(("start", self.index))
+
+    def tick(self):
+        import time
+
+        self.ticks += 1
+        time.sleep(0.001)
+        return 250.0
+
+    def stop(self):
+        _CountingLoad.events.append(("stop", self.index))
+
+
+def _real_loads(monkeypatch, fail=()):
+    _CountingLoad.events = []
+    made = {}
+
+    def make(args, device_index):
+        made[device_index] = _CountingLoad(device_index, fail=device_index in fail)
+        return made[device_index]
+
+    monkeypatch.setattr(cli, "_second_load", make)
+    monkeypatch.setattr(cli, "UNDER_LOAD_RAMP_S", 0.01)
+    return made
+
+
+def test_every_linked_card_is_loaded_before_the_first_copy_and_released_after_the_last(tmp_path, monkeypatch):
+    made = _real_loads(monkeypatch)
+    real, seen = cli.fake_transfer_speed, []
+
+    def spy(a, b, repeats, loaded=False):
+        if loaded:
+            seen.append((sorted(e for e in _CountingLoad.events), all(l.ticks > 0 for l in made.values())))
+        return real(a, b, repeats, loaded)
+
+    monkeypatch.setattr(cli, "fake_transfer_speed", spy)
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink,healthy,nvlink")
+    assert sorted(made) == [0, 1, 3]  # the card without links is not loaded again
+    assert len(seen) == 3 and all(events == [("start", 0), ("start", 1), ("start", 3)] and ticking for events, ticking in seen)
+    assert sorted(_CountingLoad.events[3:]) == [("stop", 0), ("stop", 1), ("stop", 3)]
+    assert cards[0]["checks"]["nvlink"]["transfer"]["speed_under_load"]["load_tflops"] == 250.0
+
+
+def test_if_a_card_cannot_be_loaded_again_nothing_is_reported_as_under_load(tmp_path, monkeypatch, capsys):
+    _real_loads(monkeypatch, fail={1})
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink,nvlink")
+    assert rc == 0 and "link_speed_under_load" not in summary
+    for r in cards.values():
+        assert "speed_under_load" not in r["checks"]["nvlink"]["transfer"] and "speed" in r["checks"]["nvlink"]["transfer"]
+    c = capsys.readouterr()
+    assert "warning: the speed under load was not measured: GPU 1 could not be loaded again (RuntimeError: CUDA out of memory)" in c.err
+    assert sorted(e for e in _CountingLoad.events if e[0] == "stop") == [("stop", 0), ("stop", 2)]  # nothing left running
+    assert "ran a load" not in c.out
+
+
+def test_a_card_that_gets_too_hot_under_the_second_load_stops_it_and_keeps_the_first_measurement(tmp_path, monkeypatch, capsys):
+    _real_loads(monkeypatch)
+    monkeypatch.setattr(cli, "_too_hot", lambda adapter, spec_max: True)
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink,nvlink")
+    assert rc == 0 and "link_speed_under_load" not in summary and "link_speed" in summary
+    assert all("speed_under_load" not in r["checks"]["nvlink"]["transfer"] for r in cards.values())
+    assert "warning: the speed under load was not measured: a card reached its temperature limit" in capsys.readouterr().err
+    assert len([e for e in _CountingLoad.events if e[0] == "stop"]) == 3
+
+
+def test_ctrl_c_during_the_second_load_stops_every_load(tmp_path, monkeypatch):
+    _real_loads(monkeypatch)
+
+    def interrupt(a, b, repeats, loaded=False):
+        if loaded:
+            raise KeyboardInterrupt
+        return {"bytes": 1, "out_gib_s": 1.0, "in_gib_s": 1.0, "sent_src": 1, "sent_dst": 1}
+
+    monkeypatch.setattr(cli, "fake_transfer_speed", interrupt)
+    rc, summary, cards = together(tmp_path, "nvlink,nvlink")
+    assert rc == 130
+    assert len([e for e in _CountingLoad.events if e[0] == "stop"]) == 2
+
+
+def test_the_export_shows_the_speed_under_load_as_its_own_table(tmp_path):
+    d = tmp_path / "lot"
+    main(["--fake", "nvlink,nvlink,nvlink", "--offline", "--quick", "--together", "--links", "--lot-dir", str(d)])
+    out = tmp_path / "r.html"
+    assert main(["--export", str(d), "--out", str(out)]) == 0
+    import html as h
+    import re
+
+    t = " ".join(h.unescape(re.sub(r"<[^>]+>", " ", out.read_text())).split())
+    assert "NVLink transfer speed across 3 card pairs (6 directions), measured again while 3 cards ran a load: 18 GiB/s" in t
+    assert "NVLink transfer speed, measured again while 3 cards ran a load" in t
+    assert "GPU 1 18 GiB/s 18 GiB/s" in t and "GPU 1 20 GiB/s 20 GiB/s" in t

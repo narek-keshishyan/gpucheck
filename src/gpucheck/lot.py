@@ -81,6 +81,9 @@ def lot_summary(
     speed = lot_speed([c.result for c in cards if c.result is not None])
     if speed is not None:  # only a lot whose card-to-card copies were timed has this key
         summary["link_speed"] = speed
+    loaded = lot_speed([c.result for c in cards if c.result is not None], under_load=True)
+    if loaded is not None:
+        summary["link_speed_under_load"] = loaded
     return summary
 
 
@@ -271,9 +274,10 @@ def render_lot_table(summary: dict) -> str:
         else:
             detail = c["reason"] or ""
         out.append(f"  #{c['position']}  GPU {gpu}  {model}  {identity}  {c['outcome']}  {detail}")
-    speed = lot_speed_line(summary.get("link_speed"))
-    if speed:
-        out.append(f"{speed}. This is a measurement: it is not compared with any expected value.")
+    speeds = [s for s in (lot_speed_line(summary.get(k)) for k in ("link_speed", "link_speed_under_load")) if s]
+    if speeds:
+        out += [f"{s}." for s in speeds]
+        out.append("These are measurements: they are not compared with any expected value.")
     return "\n".join(out) + "\n"
 
 

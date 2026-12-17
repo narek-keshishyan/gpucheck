@@ -359,9 +359,11 @@ def _summary(sources: list[Source], cards: list[Card]) -> str:
             bits.append("this lot did not finish (its run was stopped from outside), so the cards not reached "
                         "are recorded as not tested")
         out.append(f"<p>{'; '.join(bits)}.</p>")
-        speed = lot_speed_line(lot_speed([r.result for r in source.runs]))
-        if speed:
-            out.append(f"<p>{_e(speed)}. This is a measurement: it is not compared with any expected value.</p>")
+        results = [r.result for r in source.runs]
+        speeds = [x for x in (lot_speed_line(lot_speed(results)), lot_speed_line(lot_speed(results, True))) if x]
+        if speeds:
+            out += [f"<p>{_e(x)}.</p>" for x in speeds]
+            out.append("<p>These are measurements: they are not compared with any expected value.</p>")
     header = ["GPU", "Model", "Card identifier"]
     serials = any(c.serial for c in cards)
     if serials:
@@ -427,13 +429,18 @@ def _run_length(result: dict) -> str:
     return f"{_fmt(base, 's')} idle baseline, {_fmt(load, 's')} load"
 
 
-def _speed_table(result: dict) -> str:
-    facts = speed_facts(result)
+def _speed_table(result: dict, under_load: bool = False) -> str:
+    facts = speed_facts(result, under_load)
     if not facts or not facts["pairs"]:
         return ""
     rows = [[f"GPU {p['peer']}", _e(_fmt(p["out"], "GiB/s")), _e(_fmt(p["in"], "GiB/s"))] for p in facts["pairs"]]
     what = "NVLink transfer speed" if facts["over_nvlink"] else "Copy speed between cards (path not confirmed as NVLink)"
-    return f"<h3>{what}, measured after the load</h3>" + _table(
+    if under_load:
+        n = facts["cards_loaded"]
+        when = f"measured again while {n} card{'' if n == 1 else 's'} ran a load"
+    else:
+        when = "measured after the load"
+    return f"<h3>{what}, {when}</h3>" + _table(
         ["Other card", "From this card to it", "From it to this card"], rows)
 
 
@@ -462,6 +469,7 @@ def _run_details(n: int, run: Run, sources: list[Source]) -> str:
         out += [f"<li>{_e(label)}: {_e(text)}</li>" for label, text in lines]
         out.append("</ul>")
     out.append(_speed_table(result))
+    out.append(_speed_table(result, under_load=True))
     out.append(f'<p><strong>Not covered</strong></p><p>{_e(not_covered(result))}</p></div>')
     return "".join(out)
 

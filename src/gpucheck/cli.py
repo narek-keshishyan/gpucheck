@@ -49,7 +49,7 @@ from .metrics import derive
 from .report import render_report
 from .resultjson import build_result, canonical_dumps
 from .run import INTERRUPTED as RUN_INTERRUPTED
-from .run import NullLoad, RunConfig, execute_run
+from .run import THERMAL_MARGIN_C, UNKNOWN_GPU_THERMAL_LIMIT_C, NullLoad, RunConfig, execute_run
 from .specs import lookup
 from .upload import (
     KEY_INVALID,
@@ -606,6 +606,154 @@ def _links_now(adapter) -> dict | None:
 
 SPEED_STEP_BUDGET_S = 150.0  # what timing every pair may take in all before the payload is reduced
 _speed_clock = time.monotonic
+UNDER_LOAD_REPEATS = 2  # timed copies per direction while the cards run a load: 2 GiB each way
+UNDER_LOAD_RAMP_S = 5.0  # how long every card runs its load before the first copy is timed
+UNDER_LOAD_START_WAIT_S = 120.0  # how long to wait for every card's load to start
+UNDER_LOAD_STOP_WAIT_S = 30.0
+
+
+def _second_load(args, device_index: int):
+    """The load a card runs while copies are timed again; None for a simulated card."""
+    return None if args.fake else TorchGemmLoad(device_index=device_index)
+
+
+def _too_hot(adapter, limit_c: float) -> bool:
+    """Whether the card is at the temperature at which a run is stopped. A card that cannot be
+    read counts as too hot: nothing is watching it."""
+    try:
+        temp = adapter.sample().temp_c
+    except Exception:
+        return True
+    return temp is not None and temp >= limit_c
+
+
+class _HeldLoad:
+    """One card's load, run in a thread until told to stop."""
+
+    def __init__(self, load, gpu_index: int) -> None:
+        self.load, self.gpu_index = load, gpu_index
+        self.started, self.ended, self._stop = threading.Event(), threading.Event(), threading.Event()
+        self.error: Exception | None = None
+        self.rates: list[float] = []
+        self._thread = threading.Thread(target=self._work, daemon=True, name=f"gpucheck-load-{gpu_index}")
+
+    def _work(self) -> None:
+        try:
+            self.load.start()
+        except Exception as e:
+            self.error = e
+            self.started.set()
+            self.ended.set()
+            return
+        self.started.set()
+        try:
+            while not self._stop.is_set():
+                rate = self.load.tick()
+                if rate is not None:
+                    self.rates.append(rate)
+        except Exception as e:
+            self.error = e
+        finally:
+            self.load.stop()  # never raises
+            self.ended.set()
+
+    def begin(self) -> None:
+        self._thread.start()
+
+    def ask_to_stop(self) -> None:
+        self._stop.set()
+
+
+class _UnderLoadSkipped(Exception):
+    """The second speed measurement could not be made; the message says why."""
+
+
+def _speed_under_load(adapters, measured: list, pairs: list, involved: list[int], gpu_indices: list[int],
+                      args, copier) -> dict[int, dict]:
+    """Time the copies between every pair again while every linked card runs the load.
+
+    It runs after everything else has been measured, so it changes no other figure of the run.
+    Every card's temperature is read before each pair; at the limit a run is stopped at, the
+    loads are stopped and nothing is reported. Returns, by position, the card's
+    "speed_under_load" entry, or {} with a warning when it could not be done in full: a figure
+    taken with only some cards loaded would not be what its name says."""
+    limits = {}
+    for pos in involved:
+        spec = measured[pos].spec
+        limits[pos] = spec.max_temp_c + THERMAL_MARGIN_C if spec is not None else UNKNOWN_GPU_THERMAL_LIMIT_C
+    held: list[_HeldLoad] = []
+    _say(f"Timing copies again while {len(involved)} cards run a load...")
+    speeds: dict[int, list[dict]] = {pos: [] for pos in involved}
+    sent = {pos: 0 for pos in involved}
+    try:
+        try:
+            for pos in involved:
+                load = _second_load(args, gpu_indices[pos])
+                if load is not None:
+                    held.append(_HeldLoad(load, gpu_indices[pos]))
+            for h in held:
+                h.begin()
+            deadline = time.monotonic() + UNDER_LOAD_START_WAIT_S
+            for h in held:
+                if not h.started.wait(max(0.0, deadline - time.monotonic())):
+                    raise _UnderLoadSkipped(f"GPU {h.gpu_index} did not start its load in time")
+                if h.error is not None:
+                    raise _UnderLoadSkipped(
+                        f"GPU {h.gpu_index} could not be loaded again ({type(h.error).__name__}: {h.error})")
+            if held:
+                time.sleep(UNDER_LOAD_RAMP_S)
+            before = {pos: _links_now(adapters[pos]) for pos in involved}
+            for i, j in pairs:
+                if any(_too_hot(adapters[pos], limits[pos]) for pos in involved):
+                    raise _UnderLoadSkipped("a card reached its temperature limit")
+                for h in held:
+                    if h.error is not None or h.ended.is_set():
+                        raise _UnderLoadSkipped(f"the load on GPU {h.gpu_index} stopped")
+                try:
+                    if copier is None:
+                        sp = fake_transfer_speed(adapters[i], adapters[j], UNDER_LOAD_REPEATS, True)
+                    else:
+                        sp = copier.speed(gpu_indices[i], gpu_indices[j], UNDER_LOAD_REPEATS)
+                except Exception as e:
+                    raise _UnderLoadSkipped(
+                        f"the copy between GPU {gpu_indices[i]} and GPU {gpu_indices[j]} failed "
+                        f"({type(e).__name__}: {e})") from None
+                speeds[i].append({"peer": gpu_indices[j], "bytes": sp["bytes"],
+                                  "out_gib_s": sp["out_gib_s"], "in_gib_s": sp["in_gib_s"]})
+                speeds[j].append({"peer": gpu_indices[i], "bytes": sp["bytes"],
+                                  "out_gib_s": sp["in_gib_s"], "in_gib_s": sp["out_gib_s"]})
+                sent[i] += sp["sent_src"]
+                sent[j] += sp["sent_dst"]
+            for h in held:  # still running when the last copy ended, or the figures are not "under load"
+                if h.error is not None or h.ended.is_set():
+                    raise _UnderLoadSkipped(f"the load on GPU {h.gpu_index} stopped")
+            after = {pos: _links_now(adapters[pos]) for pos in involved}
+        finally:  # whatever happened, Ctrl-C included: leave no load running
+            for h in held:
+                h.ask_to_stop()
+            deadline = time.monotonic() + UNDER_LOAD_STOP_WAIT_S
+            for h in held:
+                h.ended.wait(max(0.0, deadline - time.monotonic()))
+    except _UnderLoadSkipped as e:
+        print(_one_line(f"warning: the speed under load was not measured: {e}"), file=sys.stderr)
+        return {}
+    rates = {h.gpu_index: h.rates for h in held}
+    out = {}
+    for pos in involved:
+        if not speeds[pos]:
+            continue
+        entry = {"cards_loaded": len(involved), "payload_bytes": min(p["bytes"] for p in speeds[pos]),
+                 "sent_bytes": sent[pos], "pairs": speeds[pos]}
+        b, a = before[pos], after[pos]
+        if b is not None and a is not None:
+            was, now = b.get("tx_kib"), a.get("tx_kib")
+            if isinstance(was, int) and isinstance(now, int) and now >= was:
+                entry["nvlink_kib"] = now - was
+        ticks = rates.get(gpu_indices[pos])
+        if ticks:  # what the card's load achieved meanwhile: the evidence that it was loaded
+            entry["load_tflops"] = sum(ticks) / len(ticks)
+        out[pos] = entry
+    return out
 
 
 def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> dict[int, dict]:
@@ -679,6 +827,11 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
                 chunk = sp["bytes"] // repeats
                 repeats = fewer
                 _say(f"note: to keep this step short, the remaining pairs are timed with {_gib(repeats * chunk)} each way")
+    after = {pos: _links_now(adapters[pos]) for pos in involved}  # before any second measurement
+    timed = [(i, j) for i, j in pairs if any(p["peer"] == gpu_indices[j] for p in speeds[i])]
+    under: dict[int, dict] = {}
+    if timed and len(timed) == len(pairs):  # only when every pair could be timed the first time
+        under = _speed_under_load(adapters, measured, pairs, involved, gpu_indices, args, copier)
     merged = {}
     for pos in involved:
         if totals[pos]["peers"]:
@@ -686,7 +839,9 @@ def _transfer_phase(adapters, measured: list, gpu_indices: list[int], args) -> d
             if speeds[pos]:
                 transfer["speed"] = {"payload_bytes": min(p["bytes"] for p in speeds[pos]),
                                      "sent_bytes": sent[pos], "pairs": speeds[pos]}
-            merged[pos] = add_transfer(measured[pos].run.checks["nvlink"], before[pos], _links_now(adapters[pos]), transfer)
+            if pos in under:
+                transfer["speed_under_load"] = under[pos]
+            merged[pos] = add_transfer(measured[pos].run.checks["nvlink"], before[pos], after[pos], transfer)
     return merged
 
 

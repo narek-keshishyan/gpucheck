@@ -261,19 +261,22 @@ def fake_transfer(a: "FakeAdapter", b: "FakeAdapter") -> dict:
 
 
 FAKE_LINK_GIB_S = 20.0
+FAKE_LINK_LOADED_GIB_S = 18.0  # while the cards run a load
 SPEED_WARMUP_BYTES = GIB  # the first copy of a pair, which is not timed
 SPEED_BYTES = 4 * GIB  # timed each way at the full payload
 
 
-def fake_transfer_speed(a: "FakeAdapter", b: "FakeAdapter", repeats: int = 4) -> dict:
+def fake_transfer_speed(a: "FakeAdapter", b: "FakeAdapter", repeats: int = 4, loaded: bool = False) -> dict:
     """One simulated speed measurement from card a to card b and back, in the shape
-    TorchTransfer.speed returns; what was sent shows on both cards' data counters."""
+    TorchTransfer.speed returns; what was sent shows on both cards' data counters.
+    `loaded` is the measurement taken while the cards run a load."""
     moved = repeats * SPEED_WARMUP_BYTES
     sent = {id(a): moved + SPEED_WARMUP_BYTES, id(b): moved}
     for card in (a, b):
         if not card.extras.get("transfer_off_nvlink"):
             card.transferred_kib += sent[id(card)] // 1024
-    rate = min(a.extras.get("link_gib_s", FAKE_LINK_GIB_S), b.extras.get("link_gib_s", FAKE_LINK_GIB_S))
+    usual = FAKE_LINK_LOADED_GIB_S if loaded else FAKE_LINK_GIB_S
+    rate = min(a.extras.get("link_gib_s", usual), b.extras.get("link_gib_s", usual))
     return {"bytes": moved, "out_gib_s": rate, "in_gib_s": rate, "sent_src": sent[id(a)], "sent_dst": sent[id(b)]}
 
 
