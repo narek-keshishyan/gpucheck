@@ -53,8 +53,9 @@ class Run:
 
 @dataclass
 class Source:
-    path: str  # as given
+    path: str  # as given; never shown: a report goes to somebody else, and a path can name people
     kind: str  # "lot" or "file"
+    name: str = ""  # the last part of the path, which is what the report shows
     summary: dict | None = None
     summary_sha256: str | None = None
     runs: list[Run] = field(default_factory=list)
@@ -129,6 +130,15 @@ def read_inputs(paths: list[str]) -> list[Source]:
         sources.append(_read_lot(path, len(sources)) if path.is_dir() else _read_file(path, len(sources)))
     if not sources:
         raise ExportError("nothing to export")
+    for source in sources:
+        try:
+            source.name = Path(source.path).resolve().name or "input"
+        except OSError:
+            source.name = Path(source.path).name or "input"
+    names = [source.name for source in sources]
+    for n, source in enumerate(sources, 1):
+        if names.count(source.name) > 1:  # two inputs with the same last part: tell them apart
+            source.name = f"{source.name} (input {n})"
     return sources
 
 
@@ -191,8 +201,7 @@ def _codes(result: dict) -> list[str]:
 
 def _source_name(source: Source) -> str:
     label = _text(_d(source.summary).get("label")) if source.summary else None
-    name = Path(source.path).name or source.path
-    return f"{label} ({name})" if label else name
+    return f"{label} ({source.name})" if label else source.name
 
 
 def _signed(v: float, unit: str) -> str:
@@ -287,7 +296,9 @@ td.k,th.k{width:24%;background:#f7f7f7;font-weight:600}
 .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
 .note{border:1px solid #bbb;background:#f7f7f7;padding:8px 10px;margin:10px 0}
 .small{font-size:12px;color:#333}
-table.files .k{width:13%}table.files th:nth-child(2){width:50%}table.files .mono{font-size:10.5px}
+table.files .k{width:11%}table.files th:nth-child(2){width:54%}table.files th:nth-child(3){width:11%}
+table.files td{font-size:12px}table.files .mono{font-size:9.5px}
+table.speed{break-inside:avoid;page-break-inside:avoid}
 .finding{margin:4px 0 8px}.finding .code{font-weight:600}
 .diff{font-weight:600;margin:8px 0}
 section.card{margin-top:28px}
@@ -441,7 +452,7 @@ def _speed_table(result: dict, under_load: bool = False) -> str:
     else:
         when = "measured after the load"
     return f"<h3>{what}, {when}</h3>" + _table(
-        ["Other card", "From this card to it", "From it to this card"], rows)
+        ["Other card", "From this card to it", "From it to this card"], rows, cls="speed")
 
 
 def _run_details(n: int, run: Run, sources: list[Source]) -> str:
@@ -513,7 +524,7 @@ def _provenance(sources: list[Source]) -> str:
     for source in sources:
         s = source.summary
         if s is not None:
-            out.append(f"<h3>Lot directory {_e(source.path)}</h3>")
+            out.append(f"<h3>Lot directory {_e(source.name)}</h3>")
             out.append(_table(None, [
                 ["Label", _e(s.get("label")) if s.get("label") else "none"],
                 ["Lot ID", f'<span class="mono">{_e(s.get("lot_id"))}</span>'],
@@ -522,15 +533,15 @@ def _provenance(sources: list[Source]) -> str:
                 ["Card files checked", "each card file matches the run ID recorded for it in lot.json"],
             ]))
         else:
-            out.append(f"<h3>Result file {_e(source.path)}</h3>")
+            out.append(f"<h3>Result file {_e(source.name)}</h3>")
         rows = []
         if source.summary_sha256:
-            rows.append(["lot.json", f'<span class="mono">{source.summary_sha256}</span>', "", "", ""])
+            rows.append(["lot.json", f'<span class="mono">{source.summary_sha256}</span>', "", ""])
         for run in source.runs:
             timing = _d(run.result.get("timing"))
             rows.append([_e(run.file), f'<span class="mono">{run.sha256}</span>', _e(_made_by(run)),
-                         _e(timing.get("started_utc")), _e(timing.get("ended_utc"))])
-        out.append(_table(["File", "SHA-256", "Made by gpucheck", "Started (UTC)", "Ended (UTC)"], rows, cls="files"))
+                         f'{_e(timing.get("started_utc"))} to {_e(timing.get("ended_utc"))}'])
+        out.append(_table(["File", "SHA-256", "Made by gpucheck", "Run started to ended (UTC)"], rows, cls="files"))
     out.append("</section>")
     return "".join(out)
 

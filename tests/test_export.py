@@ -382,3 +382,26 @@ def test_the_default_report_name(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert main(["--export", str(p)]) == 0
     assert (tmp_path / "gpucheck-report.html").exists()
+
+
+def test_the_report_names_its_inputs_without_the_folders_they_were_read_from(tmp_path):
+    """A report is handed to somebody else: the path on the seller's machine (which can hold a
+    user name or a customer's name) is not part of it. Found on the first real 8-GPU report."""
+    home = tmp_path / "home" / "a-user-name" / "customer-acme"
+    home.mkdir(parents=True)
+    d = make_lot(home, "server-each", "healthy,healthy")
+    p = make_single(home, "buyer.json")
+    rc, html = export(tmp_path, d, p)
+    assert rc == 0
+    assert "a-user-name" not in html and "customer-acme" not in html and str(tmp_path) not in html
+    t = text_of(html)
+    assert "Lot directory server-each" in t and "Result file buyer.json" in t
+
+
+def test_two_inputs_with_the_same_name_are_told_apart(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    one = make_lot(tmp_path / "a", "lot", "healthy,healthy")
+    two = make_lot(tmp_path / "b", "lot", "healthy,healthy", "--together")
+    t = text_of(export(tmp_path, one, two)[1])
+    assert "Lot directory lot (input 1)" in t and "Lot directory lot (input 2)" in t
