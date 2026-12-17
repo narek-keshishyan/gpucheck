@@ -1,14 +1,33 @@
 [project]
 name = "gpucheck-cli"
 version = "0.4.0"
-description = "Open-source CLI that health-checks NVIDIA GPUs"
+description = "Open-source CLI that tests an NVIDIA GPU and writes a report a seller can hand to the buyer: throttling, power capping, memory errors, throughput"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [
-    { name = "narekkeshishyan", email = "keshishyan01@gmail.com" }
+    { name = "Narek Keshishyan", email = "keshishyan01@gmail.com" }
 ]
 requires-python = ">=3.10"
+keywords = [
+    "gpu", "nvidia", "cuda", "nvml", "stress-test", "burn-in",
+    "benchmark", "diagnostics", "hardware-testing", "used-gpu",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: System :: Benchmark",
+    "Topic :: System :: Hardware",
+    "Topic :: System :: Monitoring",
+    "Topic :: Utilities",
+]
 dependencies = ["nvidia-ml-py"]
 
 [project.optional-dependencies]
@@ -17,6 +36,8 @@ load = ["torch"]
 [project.urls]
 Homepage = "https://gpucheck.dev"
 Repository = "https://github.com/narek-keshishyan/gpucheck"
+Issues = "https://github.com/narek-keshishyan/gpucheck/issues"
+Source = "https://github.com/narek-keshishyan/gpucheck/tree/main/src/gpucheck"
 
 [project.scripts]
 gpucheck = "gpucheck.cli:main"
